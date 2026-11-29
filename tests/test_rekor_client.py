@@ -1,3 +1,5 @@
+import os
+import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
 from alpr_perception.rekor_client import RekorClient
@@ -34,10 +36,12 @@ class TestRekorClient(unittest.TestCase):
     @patch('requests.post')
     def test_recognize_file_error(self, mock_post):
         mock_post.side_effect = Exception("Network Error")
-        # Need a dummy file to avoid FileNotFoundError
-        with open('assets/dummy.txt', 'w') as f: f.write('test')
-        
-        result = self.client.recognize_file('assets/dummy.txt')
+        # Use an isolated temp file so tests don't depend on gitignored assets/ directory
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dummy_path = os.path.join(tmpdir, "dummy.txt")
+            with open(dummy_path, "w", encoding="utf-8") as f:
+                f.write("test")
+            result = self.client.recognize_file(dummy_path)
         self.assertIn("error", result)
 
 if __name__ == "__main__":

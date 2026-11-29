@@ -120,6 +120,49 @@ class ALPRAgent:
             return True
         return False
 
+    def check_and_notify_watchlist(self, detection_result, det_date, det_time, uploader_chat_id=None, tag=None) -> int:
+        """
+        Checks if a detected license plate matches an active watchlist/banned tag and broadcasts
+        high-priority Telegram alerts to all registered ADMIN Telegram IDs.
+        Returns the number of alert messages sent.
+        """
+        plate = (detection_result or {}).get("plate", "")
+        if not plate:
+            return 0
+        active_tag = tag if tag is not None else self.db.get_vehicle_tag(plate)
+        if not active_tag:
+            return 0
+        if not active_tag.get("alert_on_sighting") and active_tag.get("category") not in ("BANNED", "WATCHLIST"):
+            return 0
+
+        admin_ids = self.db.get_admin_telegram_ids()
+        if not admin_ids and self.authorized_users:
+            admin_ids = [str(self.authorized_users[0])]
+
+        veh_desc = " ".join(
+            p for p in (
+                detection_result.get("color"),
+                detection_result.get("make"),
+                detection_result.get("model"),
+            )
+            if p and str(p).lower() != "unknown"
+        ) or "Unknown Vehicle"
+        notes = active_tag.get("notes") or "No enforcement notes."
+        alert_text = (
+            f"🚨 WATCHLIST ALERT — {active_tag['plate_number']} [{active_tag['category']}]\n\n"
+            f"• Time (AEST): {det_date} {det_time}\n"
+            f"• Vehicle: {veh_desc}\n"
+            f"• Notes: {notes}"
+        )
+        sent = 0
+        for admin_id in admin_ids:
+            try:
+                self.bot.send_message(int(admin_id), alert_text)
+                sent += 1
+            except Exception as exc:
+                print(f"--- [WATCHLIST-ERROR] Failed alerting admin {admin_id}: {exc} ---")
+        return sent
+
     def process_update(self, update):
         message = update.get('message', {})
         chat_id = message.get('chat', {}).get('id')
@@ -168,7 +211,12 @@ class ALPRAgent:
                     raw_json=raw_response
                 )
                 if db_id:
-                    self.bot.send_message(chat_id, f"✅ Detected: {result['plate']} (Saved)")
+                    tag = self.db.get_vehicle_tag(result['plate'])
+                    tag_notice = ""
+                    if tag:
+                        tag_notice = f"\n🏷️ Tag: [{tag['category']}] {tag.get('notes') or ''}".rstrip()
+                    self.bot.send_message(chat_id, f"✅ Detected: {result['plate']} (Saved){tag_notice}")
+                    self.check_and_notify_watchlist(result, det_date, det_time, uploader_chat_id=chat_id, tag=tag)
                 else:
                     self.bot.send_message(chat_id, f"✅ Detected: {result['plate']} (⚠️ Failed to save to DB)")
             else:

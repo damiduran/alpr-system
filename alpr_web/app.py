@@ -4,7 +4,7 @@ import sqlite3
 from datetime import timedelta
 import requests
 from flask import Flask, request, jsonify, session, send_file, redirect, url_for
-from alpr_data.db_manager import DBManager, VALID_ROLES
+from alpr_data.db_manager import DBManager, VALID_ROLES, VALID_TAG_CATEGORIES
 from PIL import Image
 
 app = Flask(__name__, static_folder='static', static_url_path='')
@@ -401,6 +401,52 @@ def internal_identity_sync():
         })
 
     return jsonify({"error": f"Unsupported sync action: '{action}'. Expected 'upsert', 'delete', or 'bulk_sync'."}), 400
+
+# --- VEHICLE TAGS & WATCHLIST API (ALPR v2) ---
+
+@app.route('/api/tags', methods=['GET'])
+@login_required
+def list_tags_api():
+    plate = request.args.get('plate', '').strip()
+    category = request.args.get('category', '').strip()
+    return jsonify(db.list_vehicle_tags(plate_number=plate, category=category))
+
+
+@app.route('/api/tags', methods=['POST'])
+@manager_or_admin_required
+def upsert_tag_api():
+    data = request.get_json(silent=True) or {}
+    plate = (data.get('plate_number') or '').strip().upper()
+    category = (data.get('category') or '').strip().upper()
+    notes = (data.get('notes') or '').strip()
+    alert_on_sighting = data.get('alert_on_sighting')
+    if not plate:
+        return jsonify({"error": "plate_number is required."}), 400
+    if category not in VALID_TAG_CATEGORIES:
+        return jsonify({"error": f"category must be one of {', '.join(VALID_TAG_CATEGORIES)}."}), 400
+    saved = db.upsert_vehicle_tag(
+        plate_number=plate,
+        category=category,
+        notes=notes,
+        alert_on_sighting=alert_on_sighting,
+        tagged_by=session.get('username', ''),
+    )
+    if not saved:
+        return jsonify({"error": "Failed to save vehicle tag."}), 500
+    return jsonify({"status": "ok", "tag": saved})
+
+
+@app.route('/api/tags', methods=['DELETE'])
+@manager_or_admin_required
+def delete_tag_api():
+    data = request.get_json(silent=True) or {}
+    plate = (request.args.get('plate_number') or data.get('plate_number') or '').strip().upper()
+    if not plate:
+        return jsonify({"error": "plate_number is required."}), 400
+    if db.delete_vehicle_tag(plate):
+        return jsonify({"status": "deleted", "plate_number": plate})
+    return jsonify({"error": "Tag not found."}), 404
+
 
 # --- DETECTIONS API ---
 

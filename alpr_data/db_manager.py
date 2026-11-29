@@ -2,6 +2,9 @@ import os
 import sqlite3
 import json
 
+VALID_ROLES = ("COMMITTEE", "MANAGER", "ADMIN")
+
+
 class DBManager:
     def __init__(self, db_path=None):
         if db_path is None:
@@ -16,7 +19,11 @@ class DBManager:
         self._ensure_tables()
 
     def _get_connection(self):
-        return sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=30000;")
+        return conn
 
     def _ensure_tables(self):
         detections_schema = """
@@ -40,7 +47,7 @@ class DBManager:
         CREATE TABLE IF NOT EXISTS authorized_emails (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             email TEXT UNIQUE NOT NULL,
-            role TEXT NOT NULL CHECK(role IN ('viewer', 'manager', 'admin')),
+            role TEXT NOT NULL CHECK(role IN ('COMMITTEE', 'MANAGER', 'ADMIN')),
             telegram_id TEXT,
             added_at TEXT DEFAULT CURRENT_TIMESTAMP
         );
@@ -55,23 +62,60 @@ class DBManager:
                 existing_cols = [row[1] for row in cursor.fetchall()]
                 if "telegram_id" not in existing_cols:
                     conn.execute("ALTER TABLE authorized_emails ADD COLUMN telegram_id TEXT")
+
+                # Safe idempotent migration: upgrade legacy lowercase ('viewer', 'manager', 'admin')
+                # to canonical Evergrand roles ('COMMITTEE', 'MANAGER', 'ADMIN')
+                cursor.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'authorized_emails'"
+                )
+                tbl_row = cursor.fetchone()
+                tbl_sql = (tbl_row[0] or "") if tbl_row else ""
+                if tbl_sql and "'COMMITTEE'" not in tbl_sql:
+                    conn.execute("DROP TABLE IF EXISTS authorized_emails_new")
+                    conn.execute("""
+                    CREATE TABLE authorized_emails_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        email TEXT UNIQUE NOT NULL,
+                        role TEXT NOT NULL CHECK(role IN ('COMMITTEE', 'MANAGER', 'ADMIN')),
+                        telegram_id TEXT,
+                        added_at TEXT DEFAULT CURRENT_TIMESTAMP
+                    );
+                    """)
+                    conn.execute("""
+                    INSERT INTO authorized_emails_new (id, email, role, telegram_id, added_at)
+                    SELECT
+                        id,
+                        email,
+                        CASE LOWER(TRIM(role))
+                            WHEN 'admin' THEN 'ADMIN'
+                            WHEN 'manager' THEN 'MANAGER'
+                            ELSE 'COMMITTEE'
+                        END,
+                        telegram_id,
+                        added_at
+                    FROM authorized_emails
+                    """)
+                    conn.execute("DROP TABLE authorized_emails")
+                    conn.execute("ALTER TABLE authorized_emails_new RENAME TO authorized_emails")
+
                 conn.commit()
                 self._seed_authorized_emails_from_env(conn)
         except Exception as e:
             print(f"Error initializing tables: {e}")
 
     def _seed_authorized_emails_from_env(self, conn):
-        """Seeds initial admin, manager, and viewer emails from environment variables if not already present."""
+        """Seeds initial ADMIN, MANAGER, and COMMITTEE emails from environment variables if not already present."""
         cursor = conn.cursor()
+        committee_raw = os.getenv('ALLOWED_COMMITTEE_EMAILS', os.getenv('ALLOWED_VIEWER_EMAILS', ''))
         env_mappings = [
-            ('admin', os.getenv('ALLOWED_ADMIN_EMAILS', os.getenv('ALLOWED_EMAILS', ''))),
-            ('manager', os.getenv('ALLOWED_MANAGER_EMAILS', '')),
-            ('viewer', os.getenv('ALLOWED_VIEWER_EMAILS', '')),
+            ('ADMIN', os.getenv('ALLOWED_ADMIN_EMAILS', os.getenv('ALLOWED_EMAILS', ''))),
+            ('MANAGER', os.getenv('ALLOWED_MANAGER_EMAILS', '')),
+            ('COMMITTEE', committee_raw),
         ]
         admin_emails = []
         for role, raw_str in env_mappings:
             for email in [e.strip().lower() for e in raw_str.split(',') if e.strip()]:
-                if role == 'admin':
+                if role == 'ADMIN':
                     admin_emails.append(email)
                 cursor.execute(
                     "INSERT OR IGNORE INTO authorized_emails (email, role) VALUES (?, ?)",
@@ -130,9 +174,9 @@ class DBManager:
         FROM authorized_emails
         ORDER BY
             CASE role
-                WHEN 'admin' THEN 1
-                WHEN 'manager' THEN 2
-                WHEN 'viewer' THEN 3
+                WHEN 'ADMIN' THEN 1
+                WHEN 'MANAGER' THEN 2
+                WHEN 'COMMITTEE' THEN 3
                 ELSE 4
             END,
             email ASC
@@ -149,8 +193,8 @@ class DBManager:
 
     def upsert_authorized_email(self, email: str, role: str, telegram_id=None) -> bool:
         normalized = (email or '').strip().lower()
-        role_norm = (role or '').strip().lower()
-        if not normalized or '@' not in normalized or role_norm not in ('viewer', 'manager', 'admin'):
+        role_norm = (role or '').strip().upper()
+        if not normalized or '@' not in normalized or role_norm not in VALID_ROLES:
             return False
 
         try:

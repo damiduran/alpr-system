@@ -1,5 +1,6 @@
 import os
 import sqlite3
+from contextlib import closing
 from mcp.server import MCPServer
 
 # Initialize the High-Level MCP Server
@@ -7,7 +8,18 @@ server = MCPServer("ALPR-System-MCP-Server")
 
 # Resolve absolute path to the SQLite database
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(BASE_DIR, "data", "alpr.db")
+DB_PATH = os.getenv("DB_PATH", os.path.join(BASE_DIR, "data", "alpr.db"))
+
+
+def _get_db_connection() -> sqlite3.Connection:
+    """Opens a WAL-hardened SQLite connection with busy timeout for concurrent MCP reads."""
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+    conn.execute("PRAGMA busy_timeout=30000;")
+    return conn
+
 
 @server.tool(
     name="query_vehicle_rego",
@@ -21,18 +33,16 @@ def query_vehicle_rego(plate_number: str) -> str:
         plate_number: The license plate registration string to search for.
     """
     try:
-        conn = sqlite3.connect(DB_PATH)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-        
-        # Look up last 5 sightings
-        cursor.execute(
-            "SELECT detection_date, detection_time, vehicle_make, vehicle_model, vehicle_color "
-            "FROM detections WHERE plate_number LIKE ? ORDER BY id DESC LIMIT 5",
-            (f"%{plate_number.strip()}%",)
-        )
-        rows = cursor.fetchall()
-        conn.close()
+        with closing(_get_db_connection()) as conn:
+            cursor = conn.cursor()
+            
+            # Look up last 5 sightings
+            cursor.execute(
+                "SELECT detection_date, detection_time, vehicle_make, vehicle_model, vehicle_color "
+                "FROM detections WHERE plate_number LIKE ? ORDER BY id DESC LIMIT 5",
+                (f"%{plate_number.strip()}%",)
+            )
+            rows = cursor.fetchall()
         
         if not rows:
             return f"No records found for license plate '{plate_number}' in the ALPR system."
@@ -62,17 +72,15 @@ def list_recent_detections(limit: int = 5) -> str:
         limit: The maximum number of recent detections to return. Defaults to 5.
     """
     try:
-        conn = sqlite3.connect(DB_PATH)
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-        
-        cursor.execute(
-            "SELECT plate_number, detection_date, detection_time, vehicle_make, vehicle_model, vehicle_color "
-            "FROM detections ORDER BY id DESC LIMIT ?",
-            (limit,)
-        )
-        rows = cursor.fetchall()
-        conn.close()
+        with closing(_get_db_connection()) as conn:
+            cursor = conn.cursor()
+            
+            cursor.execute(
+                "SELECT plate_number, detection_date, detection_time, vehicle_make, vehicle_model, vehicle_color "
+                "FROM detections ORDER BY id DESC LIMIT ?",
+                (limit,)
+            )
+            rows = cursor.fetchall()
         
         if not rows:
             return "No detections found in the ALPR database logs."

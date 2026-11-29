@@ -1,9 +1,10 @@
+import hmac
 import os
 import sqlite3
 from datetime import timedelta
 import requests
 from flask import Flask, request, jsonify, session, send_file, redirect, url_for
-from alpr_data.db_manager import DBManager
+from alpr_data.db_manager import DBManager, VALID_ROLES
 from PIL import Image
 
 app = Flask(__name__, static_folder='static', static_url_path='')
@@ -35,7 +36,7 @@ def get_google_client_id() -> str:
 
 def get_allowed_role_for_email(email: str):
     """
-    Determines the dashboard role ('viewer', 'manager', or 'admin') for a verified Google email
+    Determines the dashboard role ('COMMITTEE', 'MANAGER', or 'ADMIN') for a verified Google email
     by checking the SQLite authorized_emails table (falling back to environment variables if needed).
     """
     normalized = (email or '').strip().lower()
@@ -44,23 +45,23 @@ def get_allowed_role_for_email(email: str):
 
     db_role = db.get_email_role(normalized)
     if db_role:
-        return db_role
+        return db_role.strip().upper()
 
     # Fallback check against runtime environment variables (if changed after DB init)
     admin_raw = os.getenv('ALLOWED_ADMIN_EMAILS', os.getenv('ALLOWED_EMAILS', ''))
     if normalized in [e.strip().lower() for e in admin_raw.split(',') if e.strip()]:
-        db.upsert_authorized_email(normalized, 'admin')
-        return 'admin'
+        db.upsert_authorized_email(normalized, 'ADMIN')
+        return 'ADMIN'
 
     manager_raw = os.getenv('ALLOWED_MANAGER_EMAILS', '')
     if normalized in [e.strip().lower() for e in manager_raw.split(',') if e.strip()]:
-        db.upsert_authorized_email(normalized, 'manager')
-        return 'manager'
+        db.upsert_authorized_email(normalized, 'MANAGER')
+        return 'MANAGER'
 
-    viewer_raw = os.getenv('ALLOWED_VIEWER_EMAILS', '')
-    if normalized in [e.strip().lower() for e in viewer_raw.split(',') if e.strip()]:
-        db.upsert_authorized_email(normalized, 'viewer')
-        return 'viewer'
+    committee_raw = os.getenv('ALLOWED_COMMITTEE_EMAILS', os.getenv('ALLOWED_VIEWER_EMAILS', ''))
+    if normalized in [e.strip().lower() for e in committee_raw.split(',') if e.strip()]:
+        db.upsert_authorized_email(normalized, 'COMMITTEE')
+        return 'COMMITTEE'
 
     return None
 
@@ -108,7 +109,7 @@ def manager_or_admin_required(f):
     def decorated_function(*args, **kwargs):
         if 'user_id' not in session:
             return jsonify({"error": "Unauthorized. Please log in."}), 401
-        if session.get('role') not in ('manager', 'admin'):
+        if (session.get('role') or '').upper() not in ('MANAGER', 'ADMIN'):
             return jsonify({"error": "Forbidden. Manager or Admin access required."}), 403
         return f(*args, **kwargs)
     return decorated_function
@@ -120,7 +121,7 @@ def admin_required(f):
     def decorated_function(*args, **kwargs):
         if 'user_id' not in session:
             return jsonify({"error": "Unauthorized. Please log in."}), 401
-        if session.get('role') != 'admin':
+        if (session.get('role') or '').upper() != 'ADMIN':
             return jsonify({"error": "Forbidden. Admin access required."}), 403
         return f(*args, **kwargs)
     return decorated_function
@@ -233,13 +234,13 @@ def list_users():
 def upsert_user():
     data = request.get_json() or {}
     email = (data.get('email') or '').strip().lower()
-    role = (data.get('role') or '').strip().lower()
+    role = (data.get('role') or '').strip().upper()
     telegram_id = data.get('telegram_id')
 
     if not email or '@' not in email:
         return jsonify({"error": "A valid Google email address is required."}), 400
-    if role not in ('viewer', 'manager', 'admin'):
-        return jsonify({"error": "Role must be 'viewer', 'manager', or 'admin'."}), 400
+    if role not in VALID_ROLES:
+        return jsonify({"error": "Role must be 'COMMITTEE', 'MANAGER', or 'ADMIN'."}), 400
 
     if telegram_id is not None:
         telegram_id = str(telegram_id).strip()
@@ -247,12 +248,12 @@ def upsert_user():
             return jsonify({"error": "Telegram User ID must contain only digits (e.g. 1234567890)."}), 400
 
     # Prevent an admin from accidentally demoting their own logged-in account
-    if email == session.get('username', '').lower() and role != 'admin':
+    if email == session.get('username', '').lower() and role != 'ADMIN':
         return jsonify({"error": "You cannot demote your own active Admin account."}), 400
 
     if db.upsert_authorized_email(email, role, telegram_id=telegram_id):
         return jsonify({
-            "message": f"Saved {email} ({role.upper()})",
+            "message": f"Saved {email} ({role})",
             "users": db.list_authorized_emails()
         })
     return jsonify({"error": "Failed to save user permission."}), 500
@@ -275,6 +276,131 @@ def delete_user():
             "users": db.list_authorized_emails()
         })
     return jsonify({"error": "User not found or could not be removed."}), 404
+
+
+# --- CROSS-AGENT IDENTITY SYNC API (Phase 2.11: EVIE -> ALPR Fail-Closed Bearer Auth) ---
+# Uses unified Evergrand canonical roles directly (COMMITTEE / MANAGER / ADMIN) — zero role mapping.
+
+
+def _verify_identity_sync_bearer():
+    """Fail-closed constant-time Bearer token check for cross-agent identity sync."""
+    expected = os.getenv("EVERGRAND_IDENTITY_SYNC_TOKEN", "").strip()
+    if not expected:
+        return jsonify({"error": "Identity sync is not configured on this server (missing EVERGRAND_IDENTITY_SYNC_TOKEN)."}), 503
+
+    auth_header = (request.headers.get("Authorization") or "").strip()
+    if not auth_header.startswith("Bearer "):
+        return jsonify({"error": "Unauthorized. Missing Bearer token."}), 401
+
+    provided = auth_header[7:].strip()
+    if not provided or not hmac.compare_digest(provided, expected):
+        return jsonify({"error": "Unauthorized. Invalid identity sync token."}), 401
+    return None
+
+
+@app.route('/api/internal/identity-sync', methods=['GET', 'POST'])
+def internal_identity_sync():
+    """
+    Authenticated internal endpoint allowing EVIE's Admin User Registry to provision,
+    update, bulk-reconcile, or revoke ALPR web & Telegram user access in real time.
+    """
+    auth_err = _verify_identity_sync_bearer()
+    if auth_err is not None:
+        return auth_err
+
+    if request.method == 'GET':
+        return jsonify({
+            "status": "ok",
+            "users": db.list_authorized_emails()
+        })
+
+    data = request.get_json(silent=True) or {}
+    action = (data.get("action") or "upsert").strip().lower()
+
+    if action == "upsert":
+        email = (data.get("email") or "").strip().lower()
+        role = (data.get("role") or "").strip().upper()
+        telegram_id = data.get("telegram_id")
+
+        if not email or "@" not in email:
+            return jsonify({"error": "A valid email address is required."}), 400
+        if role not in VALID_ROLES:
+            return jsonify({"error": "Invalid role. Expected 'COMMITTEE', 'MANAGER', or 'ADMIN'."}), 400
+        if telegram_id is not None:
+            telegram_id = str(telegram_id).strip()
+            if telegram_id and not telegram_id.isdigit():
+                return jsonify({"error": "Telegram User ID must contain digits only."}), 400
+
+        if not db.upsert_authorized_email(email, role, telegram_id=telegram_id):
+            return jsonify({"error": "Failed to sync user into ALPR database."}), 500
+        return jsonify({
+            "status": "synced",
+            "action": "upsert",
+            "email": email,
+            "role": role,
+            "telegram_id": telegram_id,
+        })
+
+    if action == "delete":
+        email = (data.get("email") or "").strip().lower()
+        if not email or "@" not in email:
+            return jsonify({"error": "A valid email address is required."}), 400
+
+        # Protect bootstrap primary admin emails from accidental remote deletion
+        protected_admins = [
+            e.strip().lower()
+            for e in os.getenv("ALLOWED_ADMIN_EMAILS", os.getenv("ALLOWED_EMAILS", "")).split(",")
+            if e.strip()
+        ]
+        if email in protected_admins:
+            return jsonify({"error": "Cannot remotely delete a protected bootstrap Admin account."}), 400
+
+        removed = db.remove_authorized_email(email)
+        return jsonify({
+            "status": "deleted" if removed else "not_found",
+            "action": "delete",
+            "email": email,
+            "removed": removed,
+        })
+
+    if action == "bulk_sync":
+        users_list = data.get("users")
+        if not isinstance(users_list, list):
+            return jsonify({"error": "Field 'users' must be a list of user objects."}), 400
+
+        synced = []
+        skipped = []
+        for item in users_list:
+            if not isinstance(item, dict):
+                skipped.append({"reason": "invalid_entry"})
+                continue
+            email = (item.get("email") or "").strip().lower()
+            role = (item.get("role") or "").strip().upper()
+            tg_val = item.get("telegram_id")
+            if tg_val is not None:
+                tg_val = str(tg_val).strip()
+                if tg_val and not tg_val.isdigit():
+                    skipped.append({"email": email, "reason": "invalid_telegram_id"})
+                    continue
+            if not email or "@" not in email or role not in VALID_ROLES:
+                skipped.append({"email": email, "reason": "invalid_email_or_role"})
+                continue
+            if db.upsert_authorized_email(email, role, telegram_id=tg_val):
+                synced.append({"email": email, "role": role, "telegram_id": tg_val or ""})
+            else:
+                skipped.append({"email": email, "reason": "db_error"})
+
+        return jsonify({
+            "status": "ok",
+            "action": "bulk_sync",
+            "synced_count": len(synced),
+            "skipped_count": len(skipped),
+            "synced": synced,
+            "skipped": skipped,
+            "total_alpr_users": len(db.list_authorized_emails()),
+        })
+
+    return jsonify({"error": f"Unsupported sync action: '{action}'. Expected 'upsert', 'delete', or 'bulk_sync'."}), 400
 
 # --- DETECTIONS API ---
 

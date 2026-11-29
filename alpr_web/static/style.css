@@ -533,15 +533,15 @@ header .brand h2 span {
 }
 
 .role-badge.manager {
-    background-color: hsla(145, 75%, 35%, 0.12);
-    border-color: hsla(145, 75%, 35%, 0.25);
-    color: hsl(145, 75%, 28%);
+    background-color: hsla(217, 75%, 45%, 0.12);
+    border-color: hsla(217, 75%, 45%, 0.25);
+    color: hsl(217, 75%, 42%);
 }
 
-.role-badge.viewer {
-    background-color: hsla(40, 10%, 40%, 0.08);
-    border-color: hsla(40, 10%, 40%, 0.18);
-    color: var(--color-text-muted);
+.role-badge.committee {
+    background-color: hsla(152, 65%, 36%, 0.12);
+    border-color: hsla(152, 65%, 36%, 0.28);
+    color: hsl(152, 65%, 30%);
 }
 
 /* ==========================================================================

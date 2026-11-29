@@ -40,7 +40,7 @@ class TestDBAndGoogleAuth(unittest.TestCase):
         }
         res = self.client.post('/api/auth/google', json={"credential": "valid_admin_token"})
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.get_json()['user']['role'], 'admin')
+        self.assertEqual(res.get_json()['user']['role'], 'ADMIN')
 
         # Admin can list users
         list_res = self.client.get('/api/users')
@@ -48,33 +48,33 @@ class TestDBAndGoogleAuth(unittest.TestCase):
         emails = [u['email'] for u in list_res.get_json()]
         self.assertIn('admin@evergrand.com', emails)
 
-        # Admin can add a new manager user with a Telegram User ID
+        # Admin can add a new MANAGER user with a Telegram User ID
         add_res = self.client.post('/api/users', json={
             "email": "newboss@evergrand.com",
-            "role": "manager",
+            "role": "MANAGER",
             "telegram_id": "987654321"
         })
         self.assertEqual(add_res.status_code, 200)
-        self.assertEqual(self.db.get_email_role('newboss@evergrand.com'), 'manager')
+        self.assertEqual(self.db.get_email_role('newboss@evergrand.com'), 'MANAGER')
         self.assertTrue(self.db.is_telegram_id_authorized('987654321'))
         self.assertFalse(self.db.is_telegram_id_authorized('111111111'))
 
         # Non-numeric Telegram User ID should be rejected (400)
         bad_tg = self.client.post('/api/users', json={
             "email": "newboss@evergrand.com",
-            "role": "manager",
+            "role": "MANAGER",
             "telegram_id": "not-a-number"
         })
         self.assertEqual(bad_tg.status_code, 400)
 
-        # Admin can promote/demote that user to viewer while preserving their Telegram ID
-        upd_res = self.client.post('/api/users', json={"email": "newboss@evergrand.com", "role": "viewer"})
+        # Admin can demote that user to COMMITTEE while preserving their Telegram ID
+        upd_res = self.client.post('/api/users', json={"email": "newboss@evergrand.com", "role": "COMMITTEE"})
         self.assertEqual(upd_res.status_code, 200)
-        self.assertEqual(self.db.get_email_role('newboss@evergrand.com'), 'viewer')
+        self.assertEqual(self.db.get_email_role('newboss@evergrand.com'), 'COMMITTEE')
         self.assertTrue(self.db.is_telegram_id_authorized('987654321'))
 
         # Self-lockout protection: Admin cannot demote or delete themselves
-        self_demote = self.client.post('/api/users', json={"email": "admin@evergrand.com", "role": "viewer"})
+        self_demote = self.client.post('/api/users', json={"email": "admin@evergrand.com", "role": "COMMITTEE"})
         self.assertEqual(self_demote.status_code, 400)
         self_del = self.client.delete('/api/users', json={"email": "admin@evergrand.com"})
         self.assertEqual(self_del.status_code, 400)
@@ -95,7 +95,7 @@ class TestDBAndGoogleAuth(unittest.TestCase):
         }
         res = self.client.post('/api/auth/google', json={"credential": "valid_manager_token"})
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.get_json()['user']['role'], 'manager')
+        self.assertEqual(res.get_json()['user']['role'], 'MANAGER')
 
         # Manager CAN delete detections (200)
         del_res = self.client.post('/api/detections/delete', json={"ids": [id1]})
@@ -105,7 +105,7 @@ class TestDBAndGoogleAuth(unittest.TestCase):
         # Manager CANNOT access /api/users (403)
         users_res = self.client.get('/api/users')
         self.assertEqual(users_res.status_code, 403)
-        add_user_res = self.client.post('/api/users', json={"email": "x@y.com", "role": "viewer"})
+        add_user_res = self.client.post('/api/users', json={"email": "x@y.com", "role": "COMMITTEE"})
         self.assertEqual(add_user_res.status_code, 403)
 
     @patch('alpr_web.app.verify_google_id_token')
@@ -118,7 +118,7 @@ class TestDBAndGoogleAuth(unittest.TestCase):
         }
         res = self.client.post('/api/auth/google', json={"credential": "valid_viewer_token"})
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.get_json()['user']['role'], 'viewer')
+        self.assertEqual(res.get_json()['user']['role'], 'COMMITTEE')
 
         # Viewer is forbidden (403) from deleting detections
         del_res = self.client.post('/api/detections/delete', json={"ids": [id1]})

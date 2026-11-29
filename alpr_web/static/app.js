@@ -422,20 +422,21 @@ function transitionToDashboard(user) {
     state.user = user;
     dom.usernameDisplay.innerText = user.username;
     
-    // Set role badge styles
-    dom.userBadge.innerText = user.role;
-    dom.userBadge.className = `role-badge ${user.role}`;
+    // Set role badge styles (canonical roles: COMMITTEE / MANAGER / ADMIN)
+    const userRole = (user.role || 'COMMITTEE').toUpperCase();
+    dom.userBadge.innerText = userRole;
+    dom.userBadge.className = `role-badge ${userRole.toLowerCase()}`;
     
-    // Toggle delete button visibility based on role (Manager & Admin: Tier 2 & Tier 3)
-    if (user.role === 'admin' || user.role === 'manager') {
+    // Toggle delete button visibility based on role (MANAGER & ADMIN)
+    if (userRole === 'ADMIN' || userRole === 'MANAGER') {
         dom.deleteBtn.classList.remove('hidden');
     } else {
         dom.deleteBtn.classList.add('hidden');
     }
 
-    // Toggle Users & Permissions button based on role (Admin only: Tier 3)
+    // Toggle Users & Permissions button based on role (ADMIN only)
     if (dom.usersBtn) {
-        if (user.role === 'admin') {
+        if (userRole === 'ADMIN') {
             dom.usersBtn.classList.remove('hidden');
         } else {
             dom.usersBtn.classList.add('hidden');
@@ -480,7 +481,7 @@ function showUserMgmtFeedback(text, isError = false) {
 }
 
 async function fetchAuthorizedUsers() {
-    if (!state.user || state.user.role !== 'admin') return;
+    if (!state.user || (state.user.role || '').toUpperCase() !== 'ADMIN') return;
     try {
         const res = await fetch('/api/users');
         if (!res.ok) throw new Error('Failed to load users');
@@ -514,9 +515,9 @@ function renderAuthorizedUsers(users) {
                 </td>
                 <td>
                     <select class="role-select role-select-inline" onchange="saveUserPermission('${u.email}', this.value, null, false)" ${isSelf ? 'disabled title="You cannot demote your own active Admin account"' : ''}>
-                        <option value="viewer" ${u.role === 'viewer' ? 'selected' : ''}>VIEWER</option>
-                        <option value="manager" ${u.role === 'manager' ? 'selected' : ''}>MANAGER</option>
-                        <option value="admin" ${u.role === 'admin' ? 'selected' : ''}>ADMIN</option>
+                        <option value="COMMITTEE" ${(u.role || '').toUpperCase() === 'COMMITTEE' ? 'selected' : ''}>COMMITTEE</option>
+                        <option value="MANAGER" ${(u.role || '').toUpperCase() === 'MANAGER' ? 'selected' : ''}>MANAGER</option>
+                        <option value="ADMIN" ${(u.role || '').toUpperCase() === 'ADMIN' ? 'selected' : ''}>ADMIN</option>
                     </select>
                 </td>
                 <td>

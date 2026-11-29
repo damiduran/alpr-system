@@ -8,6 +8,7 @@ from datetime import datetime
 from alpr_messaging.telegram_bot import TelegramBot
 from alpr_perception.factory import get_alpr_provider
 from alpr_data.db_manager import DBManager
+from alpr_data.backup_manager import R2BackupManager, is_r2_configured, get_r2_status
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DOWNLOAD_DIR = os.path.join(BASE_DIR, 'data', 'downloads')
@@ -107,10 +108,73 @@ class ALPRAgent:
         print("--- [STARTUP] Spinning up background threads... ---")
         threading.Thread(target=self.poller, daemon=True).start()
         threading.Thread(target=self.worker, daemon=True).start()
+        threading.Thread(target=self.backup_scheduler, daemon=True).start()
         
         print("--- [STARTUP] Agent is now fully operational and monitoring. ---")
         while self.running:
             time.sleep(1)
+
+    def _is_admin_chat(self, chat_id) -> bool:
+        admin_ids = self.db.get_admin_telegram_ids()
+        if str(chat_id) in admin_ids:
+            return True
+        if not admin_ids and self.authorized_users and int(chat_id) == int(self.authorized_users[0]):
+            return True
+        return False
+
+    def _format_backup_summary(self, res: dict, trigger_label: str = "Scheduled") -> str:
+        kb = round(res.get("db_gz_bytes", 0) / 1024, 1)
+        counts = res.get("counts") or {}
+        return (
+            f"☁️ ALPR R2 Backup Complete ({trigger_label})\n\n"
+            f"• Bucket: {res.get('bucket')}\n"
+            f"• DB Snapshot: {kb} KB ({counts.get('detections', 0)} detections, "
+            f"{counts.get('authorized_emails', 0)} users, {counts.get('vehicle_tags', 0)} tags)\n"
+            f"• Images: +{res.get('images_uploaded', 0)} new "
+            f"({res.get('images_total_in_r2', 0)} total mirrored)\n"
+            f"• Pruned Old DBs: {res.get('pruned_db_snapshots', 0)}\n"
+            f"• Duration: {res.get('duration_seconds', 0)}s"
+        )
+
+    def backup_scheduler(self):
+        """Runs an automated WAL-safe R2 backup once daily at BACKUP_HOUR_AEST (default 2:00 AM Sydney)."""
+        if not is_r2_configured():
+            print("--- [BACKUP] Cloudflare R2 credentials not set; daily backup scheduler inactive. ---")
+            return
+        cfg = get_r2_status()
+        target_hour = cfg["schedule_hour_aest"]
+        print(f"--- [BACKUP] Daily Cloudflare R2 backup scheduler active (hour={target_hour:02d}:00 AEST, bucket={cfg['bucket']}). ---")
+        syd_tz = pytz.timezone("Australia/Sydney")
+        last_backup_date = None
+
+        while self.running:
+            try:
+                now_syd = datetime.now(syd_tz)
+                today_str = now_syd.strftime("%Y-%m-%d")
+                if now_syd.hour == target_hour and last_backup_date != today_str:
+                    print(f"--- [BACKUP] Starting scheduled daily R2 backup for {today_str}... ---")
+                    res = R2BackupManager().run_backup(db_path=self.db.db_path, download_dir=DOWNLOAD_DIR)
+                    last_backup_date = today_str
+                    summary = self._format_backup_summary(res, trigger_label="Daily 02:00 AEST")
+                    print(f"--- [BACKUP] {summary.splitlines()[0]} (db={res['db_key']}, +{res['images_uploaded']} imgs) ---")
+                    admin_ids = self.db.get_admin_telegram_ids() or ([str(self.authorized_users[0])] if self.authorized_users else [])
+                    for admin_id in admin_ids:
+                        try:
+                            self.bot.send_message(int(admin_id), summary)
+                        except Exception as tg_err:
+                            print(f"--- [BACKUP-WARN] Could not notify admin {admin_id}: {tg_err} ---")
+            except Exception as exc:
+                print(f"--- [BACKUP-ERROR] Scheduled R2 backup failed: {exc} ---")
+                admin_ids = self.db.get_admin_telegram_ids() or ([str(self.authorized_users[0])] if self.authorized_users else [])
+                for admin_id in admin_ids:
+                    try:
+                        self.bot.send_message(int(admin_id), f"⚠️ ALPR Daily R2 Backup Failed:\n{str(exc)[:300]}")
+                    except Exception:
+                        pass
+                # Avoid tight retry loop on persistent failure; retry next hour
+                time.sleep(3600)
+                continue
+            time.sleep(60)
 
     def is_user_authorized(self, chat_id) -> bool:
         """Checks if a Telegram chat_id is authorized via SQLite authorized_emails or fallback .env AUTHORIZED_USERS."""
@@ -234,6 +298,19 @@ class ALPRAgent:
                         self.bot.send_message(chat_id, response)
                     else:
                         self.bot.send_message(chat_id, "No sightings found.")
+            elif text == '/backup':
+                if not self._is_admin_chat(chat_id):
+                    self.bot.send_message(chat_id, "🚫 Access denied: `/backup` is restricted to Evergrand Admins.")
+                elif not is_r2_configured():
+                    self.bot.send_message(chat_id, "⚠️ Cloudflare R2 backup is not configured on this server.")
+                else:
+                    self.bot.send_message(chat_id, "☁️ Starting WAL-safe R2 backup (DB + new images)...")
+                    try:
+                        res = R2BackupManager().run_backup(db_path=self.db.db_path, download_dir=DOWNLOAD_DIR)
+                        self.bot.send_message(chat_id, self._format_backup_summary(res, trigger_label="Manual"))
+                    except Exception as e:
+                        print(f"--- [BACKUP-ERROR] Manual backup failed: {e} ---")
+                        self.bot.send_message(chat_id, f"❌ Backup failed: {str(e)[:250]}")
             elif text == '/export':
                 detections = self.db.get_all_detections()
                 if detections:

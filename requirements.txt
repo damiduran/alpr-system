@@ -4,3 +4,4 @@ Flask
 Pillow
 mcp
 uvicorn
+boto3

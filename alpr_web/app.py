@@ -5,6 +5,7 @@ from datetime import timedelta
 import requests
 from flask import Flask, request, jsonify, session, send_file, redirect, url_for
 from alpr_data.db_manager import DBManager, VALID_ROLES, VALID_TAG_CATEGORIES
+from alpr_data.backup_manager import R2BackupManager, is_r2_configured, get_r2_status
 from PIL import Image
 
 app = Flask(__name__, static_folder='static', static_url_path='')
@@ -446,6 +447,32 @@ def delete_tag_api():
     if db.delete_vehicle_tag(plate):
         return jsonify({"status": "deleted", "plate_number": plate})
     return jsonify({"error": "Tag not found."}), 404
+
+
+# --- AUTOMATED CLOUDFLARE R2 BACKUP API (Admin Only) ---
+
+@app.route('/api/admin/backup/status', methods=['GET'])
+@admin_required
+def admin_backup_status():
+    return jsonify(get_r2_status())
+
+
+@app.route('/api/admin/backup', methods=['POST'])
+@admin_required
+def admin_trigger_backup():
+    if not is_r2_configured():
+        return jsonify({"error": "Cloudflare R2 backup credentials are not configured."}), 503
+    try:
+        data = request.get_json(silent=True) or {}
+        include_images = bool(data.get("include_images", True))
+        result = R2BackupManager().run_backup(
+            db_path=db.db_path,
+            download_dir=DOWNLOAD_DIR,
+            include_images=include_images,
+        )
+        return jsonify(result)
+    except Exception as exc:
+        return jsonify({"error": f"Backup failed: {exc}"}), 500
 
 
 # --- DETECTIONS API ---

@@ -13,13 +13,16 @@ from alpr_data.backup_manager import R2BackupManager, is_r2_configured, get_r2_s
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DOWNLOAD_DIR = os.path.join(BASE_DIR, 'data', 'downloads')
 
-def run_web_server(port):
-    print(f"--- [SYSTEM] Starting Unified ASGI Server (Flask + MCP) on port {port} ---")
+def run_web_server(port, health_provider=None):
+    print(f"--- [SYSTEM] Starting Unified ASGI Server (Flask + MCP) on port {port} ---", flush=True)
     import uvicorn
     from starlette.applications import Starlette
     from starlette.middleware.wsgi import WSGIMiddleware
     from alpr_web.app import app as flask_app
     from alpr_mcp_server import server as mcp_server
+
+    if health_provider is not None:
+        flask_app.config['AGENT_HEALTH_FN'] = health_provider
     
     # Create the root Starlette application
     asgi_app = Starlette()
@@ -63,56 +66,129 @@ class ALPRAgent:
         self.db = DBManager()
         self.queue = Queue()
         self.running = True
+        self.last_poll_heartbeat = time.monotonic()
+        self._poller_thread = None
+        self._worker_thread = None
+        self.poller_stall_warn_seconds = int(os.getenv("POLLER_STALL_WARN_SECONDS", "120"))
+        self.poller_stall_exit_seconds = int(os.getenv("POLLER_STALL_EXIT_SECONDS", "300"))
 
     def poller(self):
-        print("--- [THREADS] Polling thread active. ---")
+        print("--- [THREADS] Polling thread active. ---", flush=True)
         while self.running:
             try:
                 updates = self.bot.get_updates()
+                self.last_poll_heartbeat = time.monotonic()
                 for update in updates:
                     self.queue.put(update)
                     self.bot.offset = update['update_id'] + 1
             except Exception as e:
-                print(f"--- [ERROR] Polling error: {e} ---")
+                self.last_poll_heartbeat = time.monotonic()
+                print(f"--- [ERROR] Polling error: {e} ---", flush=True)
                 time.sleep(4) # Extra wait on error
-            
+
             # Consistent heartbeat delay
             time.sleep(1)
 
     def worker(self):
-        print("--- [THREADS] Worker thread active. ---")
+        print("--- [THREADS] Worker thread active. ---", flush=True)
         while self.running:
             update = self.queue.get()
             try:
                 self.process_update(update)
             except Exception as e:
-                print(f"--- [ERROR] Processing error: {e} ---")
+                print(f"--- [ERROR] Processing error: {e} ---", flush=True)
             self.queue.task_done()
 
+    def get_health_status(self) -> dict:
+        seconds_since_poll = round(time.monotonic() - self.last_poll_heartbeat, 1)
+        poller_alive = bool(self._poller_thread and self._poller_thread.is_alive())
+        worker_alive = bool(self._worker_thread and self._worker_thread.is_alive())
+        healthy = (
+            self.running
+            and poller_alive
+            and worker_alive
+            and seconds_since_poll <= self.poller_stall_warn_seconds
+        )
+        return {
+            "status": "ok" if healthy else "degraded",
+            "agent_attached": True,
+            "poller_alive": poller_alive,
+            "worker_alive": worker_alive,
+            "seconds_since_last_poll": seconds_since_poll,
+            "queue_size": self.queue.qsize(),
+        }
+
+    def check_watchdog(self, allow_exit: bool = True) -> dict:
+        """Monitors poller/worker threads, restarts dead threads, and exits if poller hard-stalls."""
+        restarted = []
+        if self._poller_thread is not None and not self._poller_thread.is_alive():
+            print("--- [WATCHDOG] Poller thread stopped unexpectedly; restarting... ---", flush=True)
+            self.last_poll_heartbeat = time.monotonic()
+            self._poller_thread = threading.Thread(target=self.poller, daemon=True)
+            self._poller_thread.start()
+            restarted.append("poller")
+
+        if self._worker_thread is not None and not self._worker_thread.is_alive():
+            print("--- [WATCHDOG] Worker thread stopped unexpectedly; restarting... ---", flush=True)
+            self._worker_thread = threading.Thread(target=self.worker, daemon=True)
+            self._worker_thread.start()
+            restarted.append("worker")
+
+        elapsed = time.monotonic() - self.last_poll_heartbeat
+        stalled = False
+        if elapsed > self.poller_stall_exit_seconds:
+            stalled = True
+            print(
+                f"--- [WATCHDOG-FATAL] Poller stalled for {elapsed:.1f}s "
+                f"(limit {self.poller_stall_exit_seconds}s); exiting for container restart. ---",
+                flush=True,
+            )
+            if allow_exit:
+                os._exit(1)
+        elif elapsed > self.poller_stall_warn_seconds:
+            stalled = True
+            print(
+                f"--- [WATCHDOG-WARN] Poller has not completed a cycle in {elapsed:.1f}s. ---",
+                flush=True,
+            )
+
+        return {"restarted": restarted, "stalled": stalled, "elapsed_seconds": round(elapsed, 1)}
+
     def run(self):
-        print("--- [STARTUP] ALPR Agent initiating... ---")
+        print("--- [STARTUP] ALPR Agent initiating... ---", flush=True)
         try:
             # Test initialization to catch config errors early
             self.bot = TelegramBot()
             self.perception = get_alpr_provider()
-            print("--- [STARTUP] Bot and Perception Engine ready. ---")
+            print("--- [STARTUP] Bot and Perception Engine ready. ---", flush=True)
         except Exception as e:
-            print(f"--- [FATAL] Agent configuration error: {e} ---")
+            print(f"--- [FATAL] Agent configuration error: {e} ---", flush=True)
             self.running = False
             return
 
-        # Start Web Dashboard Server (which handles Railway health checks on /)
+        # Start Web Dashboard Server (which handles Railway health checks on / and /health)
         port = int(os.getenv("PORT", 8080))
-        threading.Thread(target=run_web_server, args=(port,), daemon=True).start()
+        threading.Thread(
+            target=run_web_server,
+            args=(port, self.get_health_status),
+            daemon=True,
+        ).start()
 
-        print("--- [STARTUP] Spinning up background threads... ---")
-        threading.Thread(target=self.poller, daemon=True).start()
-        threading.Thread(target=self.worker, daemon=True).start()
+        print("--- [STARTUP] Spinning up background threads... ---", flush=True)
+        self.last_poll_heartbeat = time.monotonic()
+        self._poller_thread = threading.Thread(target=self.poller, daemon=True)
+        self._worker_thread = threading.Thread(target=self.worker, daemon=True)
+        self._poller_thread.start()
+        self._worker_thread.start()
         threading.Thread(target=self.backup_scheduler, daemon=True).start()
-        
-        print("--- [STARTUP] Agent is now fully operational and monitoring. ---")
+
+        print("--- [STARTUP] Agent is now fully operational and monitoring. ---", flush=True)
+        last_watchdog_check = time.monotonic()
         while self.running:
             time.sleep(1)
+            if time.monotonic() - last_watchdog_check >= 15:
+                self.check_watchdog(allow_exit=True)
+                last_watchdog_check = time.monotonic()
 
     def _is_admin_chat(self, chat_id) -> bool:
         admin_ids = self.db.get_admin_telegram_ids()
@@ -245,18 +321,29 @@ class ALPRAgent:
                 pass
             return
 
-        if 'photo' in message:
+        is_image_doc = (
+            'document' in message
+            and str(message['document'].get('mime_type', '')).lower().startswith('image/')
+        )
+        if 'photo' in message or is_image_doc:
             # Convert UTC timestamp from Telegram to AEST (Australia/Sydney)
             utc_date = datetime.fromtimestamp(message['date'], tz=pytz.UTC)
             aest_date = utc_date.astimezone(pytz.timezone('Australia/Sydney'))
             det_date = aest_date.strftime('%Y-%m-%d')
             det_time = aest_date.strftime('%H:%M:%S')
-            photo = message['photo'][-1]
-            file_id = photo['file_id']
+            if 'photo' in message:
+                file_id = message['photo'][-1]['file_id']
+            else:
+                file_id = message['document']['file_id']
+            print(f"--- [PHOTO] Received image from chat_id={chat_id} file_id={file_id} ---", flush=True)
             self.bot.send_message(chat_id, "📸 Image received. Analyzing vehicle...")
             os.makedirs(DOWNLOAD_DIR, exist_ok=True)
             local_path = os.path.join(DOWNLOAD_DIR, f"{file_id}.jpg")
-            self.bot.download_file(file_id, local_path)
+            downloaded = self.bot.download_file(file_id, local_path)
+            if not downloaded or not os.path.exists(local_path):
+                print(f"--- [PHOTO-ERROR] Failed to download file_id={file_id} for chat_id={chat_id} ---", flush=True)
+                self.bot.send_message(chat_id, "⚠️ Could not download image from Telegram. Please try sending it again.")
+                return
             raw_response = self.perception.recognize_file(local_path)
             result = self.perception.parse_best_result(raw_response)
             if result:
@@ -274,6 +361,7 @@ class ALPRAgent:
                     image_path=local_path,
                     raw_json=raw_response
                 )
+                print(f"--- [PHOTO] Processed image for chat_id={chat_id}: plate={result['plate']} db_id={db_id} ---", flush=True)
                 if db_id:
                     tag = self.db.get_vehicle_tag(result['plate'])
                     tag_notice = ""
@@ -284,6 +372,7 @@ class ALPRAgent:
                 else:
                     self.bot.send_message(chat_id, f"✅ Detected: {result['plate']} (⚠️ Failed to save to DB)")
             else:
+                print(f"--- [PHOTO] No plate detected for chat_id={chat_id} (error={raw_response.get('error') if isinstance(raw_response, dict) else None}) ---", flush=True)
                 self.bot.send_message(chat_id, "❌ No plate detected.")
         elif 'text' in message:
             text = message['text']

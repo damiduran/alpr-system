@@ -38,7 +38,13 @@ class PlateRecognizerClient(ALPRProvider):
         try:
             with open(image_path, 'rb') as fp:
                 files = {'upload': fp}
-                response = requests.post(self.base_url, headers=headers, data=data, files=files)
+                response = requests.post(
+                    self.base_url,
+                    headers=headers,
+                    data=data,
+                    files=files,
+                    timeout=(10, 30),
+                )
                 self.last_call_time = time.time()
                 response.raise_for_status()
                 return response.json()

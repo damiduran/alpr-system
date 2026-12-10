@@ -4,6 +4,9 @@ FROM python:3.12-slim
 # Set the working directory in the container
 WORKDIR /app
 
+# Flush stdout/stderr immediately for real-time cloud logs
+ENV PYTHONUNBUFFERED=1
+
 # Copy the requirements file into the container
 COPY requirements.txt .
 

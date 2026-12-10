@@ -33,7 +33,12 @@ class RekorClient(ALPRProvider):
             with open(image_path, 'rb') as img_file:
                 files = {'image': img_file}
                 try:
-                    response = requests.post(self.base_url, params=params, files=files)
+                    response = requests.post(
+                        self.base_url,
+                        params=params,
+                        files=files,
+                        timeout=(10, 30),
+                    )
                     response.raise_for_status()
                     return response.json()
                 except requests.exceptions.RequestException as e:

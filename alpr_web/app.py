@@ -135,6 +135,16 @@ def index():
     return send_file(os.path.join(app.static_folder, 'index.html'))
 
 
+@app.route('/health', methods=['GET'])
+def health_check():
+    health_fn = app.config.get('AGENT_HEALTH_FN')
+    if callable(health_fn):
+        status = health_fn()
+        code = 200 if status.get('status') == 'ok' else 503
+        return jsonify(status), code
+    return jsonify({"status": "ok", "agent_attached": False}), 200
+
+
 @app.route('/manifest.json')
 def serve_manifest():
     return send_file(

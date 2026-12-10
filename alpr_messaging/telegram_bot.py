@@ -7,6 +7,12 @@ class TelegramBot:
     Messaging Module: A simple Telegram bot using polling via requests.
     This acts as the agent's 'Ears' and 'Eyes'.
     """
+    CONNECT_TIMEOUT = 10
+    POLL_TIMEOUT = 30
+    POLL_READ_TIMEOUT = 45
+    API_READ_TIMEOUT = 20
+    FILE_READ_TIMEOUT = 60
+
     def __init__(self, token=None):
         self.token = token or os.getenv('TELEGRAM_TOKEN')
         if not self.token or self.token == 'None':
@@ -14,24 +20,48 @@ class TelegramBot:
         self.base_url = f"https://api.telegram.org/bot{self.token}"
         self.offset = 0
 
+    def _sanitize_error(self, exc) -> str:
+        msg = str(exc)
+        if self.token:
+            msg = msg.replace(self.token, "<REDACTED>")
+        return msg
+
     def get_updates(self):
         url = f"{self.base_url}/getUpdates"
-        params = {'offset': self.offset, 'timeout': 30}
+        params = {'offset': self.offset, 'timeout': self.POLL_TIMEOUT}
         try:
-            response = requests.get(url, params=params)
+            response = requests.get(
+                url,
+                params=params,
+                timeout=(self.CONNECT_TIMEOUT, self.POLL_READ_TIMEOUT),
+            )
             response.raise_for_status()
             data = response.json()
             if data.get("ok"):
                 return data.get("result", [])
             return []
+        except requests.exceptions.Timeout:
+            print("Error getting updates: Telegram long-poll request timed out; retrying.", flush=True)
+            return []
         except Exception as e:
-            print(f"Error getting updates: {e}")
+            print(f"Error getting updates: {self._sanitize_error(e)}", flush=True)
             return []
 
     def send_message(self, chat_id, text):
         url = f"{self.base_url}/sendMessage"
         payload = {'chat_id': chat_id, 'text': text}
-        requests.post(url, json=payload)
+        try:
+            res = requests.post(
+                url,
+                json=payload,
+                timeout=(self.CONNECT_TIMEOUT, self.API_READ_TIMEOUT),
+            )
+            res.raise_for_status()
+            return res.json()
+        except Exception as e:
+            sanitized = self._sanitize_error(e)
+            print(f"Error sending message to {chat_id}: {sanitized}", flush=True)
+            raise RuntimeError(sanitized) from None
 
     def send_document(self, chat_id, document_path):
         url = f"{self.base_url}/sendDocument"
@@ -39,25 +69,45 @@ class TelegramBot:
             with open(document_path, 'rb') as doc:
                 files = {'document': doc}
                 data = {'chat_id': chat_id}
-                res = requests.post(url, data=data, files=files)
-                print(f"Telegram sendDocument response: {res.text}")
+                res = requests.post(
+                    url,
+                    data=data,
+                    files=files,
+                    timeout=(self.CONNECT_TIMEOUT, self.FILE_READ_TIMEOUT),
+                )
+                res.raise_for_status()
+                print(f"Telegram sendDocument status: {res.status_code}", flush=True)
                 return res.json()
         except Exception as e:
-            print(f"send_document exception: {e}")
+            print(f"send_document exception: {self._sanitize_error(e)}", flush=True)
             return None
 
     def download_file(self, file_id, destination):
-        # 1. Get file path
-        url = f"{self.base_url}/getFile"
-        res = requests.get(url, params={'file_id': file_id}).json()
-        if not res.get("ok"):
+        try:
+            # 1. Get file path
+            url = f"{self.base_url}/getFile"
+            meta_res = requests.get(
+                url,
+                params={'file_id': file_id},
+                timeout=(self.CONNECT_TIMEOUT, self.API_READ_TIMEOUT),
+            )
+            meta_res.raise_for_status()
+            res = meta_res.json()
+            if not res.get("ok"):
+                return None
+
+            file_path = res["result"]["file_path"]
+            # 2. Download the file
+            download_url = f"https://api.telegram.org/file/bot{self.token}/{file_path}"
+            file_res = requests.get(
+                download_url,
+                timeout=(self.CONNECT_TIMEOUT, self.FILE_READ_TIMEOUT),
+            )
+            file_res.raise_for_status()
+
+            with open(destination, 'wb') as f:
+                f.write(file_res.content)
+            return destination
+        except Exception as e:
+            print(f"download_file exception for {file_id}: {self._sanitize_error(e)}", flush=True)
             return None
-        
-        file_path = res["result"]["file_path"]
-        # 2. Download the file
-        download_url = f"https://api.telegram.org/file/bot{self.token}/{file_path}"
-        file_res = requests.get(download_url)
-        
-        with open(destination, 'wb') as f:
-            f.write(file_res.content)
-        return destination

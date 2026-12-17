@@ -18,7 +18,19 @@ const state = {
         'detection_time'
     ],
     sortBy: null,
-    sortOrder: 'none' // 'asc', 'desc', 'none'
+    sortOrder: 'none', // 'asc', 'desc', 'none'
+    topVehiclesWindow: '30d',
+    topVehiclesData: null,
+    topVehiclesCollapsed: false
+};
+
+const TOP_WINDOW_LABELS = {
+    '7d': 'Last 7 days',
+    '15d': 'Last 15 days',
+    '30d': 'Last 30 days',
+    '60d': 'Last 60 days',
+    '90d': 'Last 90 days',
+    'all': 'All time'
 };
 
 // Column Label Map
@@ -72,6 +84,18 @@ const dom = {
     tableHeaders: document.getElementById('table-headers'),
     tableBody: document.getElementById('table-body'),
     mobileCardsContainer: document.getElementById('mobile-cards-container'),
+    detectionsSection: document.getElementById('detections-section'),
+
+    topVehiclesSection: document.getElementById('top-vehicles-section'),
+    topVehiclesSummary: document.getElementById('top-vehicles-summary'),
+    topVehiclesTimeframes: document.getElementById('top-vehicles-timeframes'),
+    topVehiclesBody: document.getElementById('top-vehicles-body'),
+    topVehiclesList: document.getElementById('top-vehicles-list'),
+    toggleTopVehiclesBtn: document.getElementById('toggle-top-vehicles-btn'),
+    topVehiclesFilterHint: document.getElementById('top-vehicles-filter-hint'),
+    activeFilterPlate: document.getElementById('active-filter-plate'),
+    activeFilterCount: document.getElementById('active-filter-count'),
+    clearTopFilterBtn: document.getElementById('clear-top-filter-btn'),
     
     imageModal: document.getElementById('image-modal'),
     modalImage: document.getElementById('modal-image'),
@@ -288,13 +312,54 @@ function registerEventListeners() {
         clearTimeout(searchDebounceTimeout);
         searchDebounceTimeout = setTimeout(() => {
             state.searchQuery = dom.searchPlate.value.trim();
+            updateTopVehicleActiveHighlight();
             fetchDetections();
         }, 300); // 300ms delay
     });
 
+    // Top Vehicle Occurrences Timeframe Switcher (30d / 60d / 90d / all)
+    if (dom.topVehiclesTimeframes) {
+        dom.topVehiclesTimeframes.addEventListener('click', (e) => {
+            const btn = e.target.closest('.timeframe-btn');
+            if (!btn) return;
+            const win = btn.dataset.window;
+            if (!win || win === state.topVehiclesWindow) return;
+            state.topVehiclesWindow = win;
+            dom.topVehiclesTimeframes.querySelectorAll('.timeframe-btn').forEach(b => {
+                const isActive = b.dataset.window === win;
+                b.classList.toggle('active', isActive);
+                b.setAttribute('aria-selected', isActive ? 'true' : 'false');
+            });
+            fetchTopVehicles(win);
+        });
+    }
+
+    // Collapse / Expand Top Vehicles Panel
+    if (dom.toggleTopVehiclesBtn && dom.topVehiclesBody) {
+        dom.toggleTopVehiclesBtn.addEventListener('click', () => {
+            state.topVehiclesCollapsed = !state.topVehiclesCollapsed;
+            dom.topVehiclesBody.classList.toggle('hidden', state.topVehiclesCollapsed);
+            dom.toggleTopVehiclesBtn.setAttribute('aria-expanded', state.topVehiclesCollapsed ? 'false' : 'true');
+            dom.toggleTopVehiclesBtn.innerHTML = state.topVehiclesCollapsed
+                ? '<i class="fa-solid fa-chevron-down"></i>'
+                : '<i class="fa-solid fa-chevron-up"></i>';
+        });
+    }
+
+    // Clear Plate Filter triggered from Top Vehicles card
+    if (dom.clearTopFilterBtn) {
+        dom.clearTopFilterBtn.addEventListener('click', () => {
+            dom.searchPlate.value = '';
+            state.searchQuery = '';
+            updateTopVehicleActiveHighlight();
+            fetchDetections();
+        });
+    }
+
     // Refresh Button Click
     dom.refreshBtn.addEventListener('click', () => {
         fetchDetections();
+        fetchTopVehicles();
     });
 
     // Admin Users & Permissions Toggle (Admin only - Tier 3)
@@ -350,6 +415,7 @@ function registerEventListeners() {
                 if (selectAll) selectAll.checked = false;
                 
                 fetchDetections();
+                fetchTopVehicles();
             } else {
                 alert(data.error || 'Failed to delete records.');
             }
@@ -448,12 +514,14 @@ function transitionToDashboard(user) {
     dom.dashboardView.classList.add('active');
     
     fetchDetections();
+    fetchTopVehicles();
 }
 
 function transitionToLogin() {
     state.user = null;
     state.detections = [];
     state.originalDetections = [];
+    state.topVehiclesData = null;
     state.sortBy = null;
     state.sortOrder = 'none';
     dom.deleteBtn.classList.add('hidden');
@@ -739,6 +807,259 @@ function sortDetections() {
     });
 }
 
+// --- TOP VEHICLE OCCURRENCES ANALYTICS (30d / 60d / 90d / ALL) ---
+
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function capitalizeWord(value) {
+    const str = String(value || '').trim();
+    if (!str) return '';
+    return str.charAt(0).toUpperCase() + str.slice(1);
+}
+
+async function fetchTopVehicles(windowKey = state.topVehiclesWindow) {
+    if (!state.user || !dom.topVehiclesList) return;
+    const targetWindow = windowKey || '30d';
+
+    try {
+        dom.topVehiclesList.innerHTML = `<div class="top-vehicles-empty">Loading occurrence rankings...</div>`;
+        const res = await fetch(`/api/analytics/top-vehicles?window=${encodeURIComponent(targetWindow)}&limit=10`);
+        if (!res.ok) {
+            if (res.status === 401) {
+                transitionToLogin();
+                return;
+            }
+            throw new Error('Failed to load top vehicle occurrences');
+        }
+        const data = await res.json();
+        // Ignore stale response if user switched tab mid-request
+        if (targetWindow !== state.topVehiclesWindow) return;
+        state.topVehiclesData = data;
+        renderTopVehicles();
+    } catch (e) {
+        console.error('Failed to load top vehicles:', e);
+        if (dom.topVehiclesSummary) {
+            dom.topVehiclesSummary.textContent = 'Unable to load occurrence summary.';
+        }
+        dom.topVehiclesList.innerHTML = `<div class="top-vehicles-empty top-vehicles-error"><i class="fa-solid fa-circle-xmark"></i> Failed to load top vehicle occurrences.</div>`;
+    }
+}
+
+function renderTopVehicles() {
+    if (!dom.topVehiclesList) return;
+    const data = state.topVehiclesData;
+    const winLabel = TOP_WINDOW_LABELS[state.topVehiclesWindow] || 'Selected period';
+
+    if (!data) {
+        dom.topVehiclesList.innerHTML = `<div class="top-vehicles-empty">No occurrence data available.</div>`;
+        return;
+    }
+
+    const totalSightings = Number(data.total_sightings || 0);
+    const featuredVehicles = Number(data.featured_vehicles ?? (Array.isArray(data.vehicles) ? data.vehicles.length : 0));
+    const minVisits = Number(data.min_visits || 2);
+    const visitHours = Number(data.visit_window_hours || 12);
+    const vehicles = Array.isArray(data.vehicles) ? data.vehicles : [];
+
+    if (dom.topVehiclesSummary) {
+        const sightingWord = totalSightings === 1 ? 'sighting' : 'sightings';
+        const vehicleWord = featuredVehicles === 1 ? 'repeat vehicle' : 'repeat vehicles';
+        dom.topVehiclesSummary.textContent = `${featuredVehicles} ${vehicleWord} (${minVisits}+ visits, ${visitHours}h rule) · ${totalSightings} ${sightingWord} · ${winLabel}`;
+    }
+
+    if (vehicles.length === 0) {
+        dom.topVehiclesList.innerHTML = `<div class="top-vehicles-empty">No vehicles with ${minVisits}+ visits (${visitHours}h rule) recorded for ${escapeHtml(winLabel.toLowerCase())}.</div>`;
+        updateTopVehicleActiveHighlight();
+        return;
+    }
+
+    const maxVisits = Math.max(...vehicles.map(v => Number(v.visit_count ?? v.sighting_count ?? 0)), 1);
+    const currentFilterNorm = (state.searchQuery || '').replace(/\s+/g, '').toUpperCase();
+
+    let html = '';
+    vehicles.forEach((v, idx) => {
+        const rank = v.rank || (idx + 1);
+        const rankClass = rank === 1 ? 'rank-1' : 'rank-default';
+        const visits = Number(v.visit_count ?? v.sighting_count ?? 0);
+        const sightings = Number(v.sighting_count || 0);
+        const daysCount = Number(v.distinct_days || 0);
+        const barPct = Math.max(8, Math.round((visits / maxVisits) * 100));
+        const plateRaw = v.plate_number || 'UNKNOWN';
+        const plateEsc = escapeHtml(plateRaw);
+        const plateNorm = plateRaw.replace(/\s+/g, '').toUpperCase();
+        const isActiveFilter = currentFilterNorm && currentFilterNorm === plateNorm;
+        const isBylawReview = Boolean(v.bylaw_50_review);
+        const bylawReasonEsc = escapeHtml(v.bylaw_50_reason || 'Flagged for By-Law 50 visitor parking review');
+
+        const specsParts = [
+            capitalizeWord(v.vehicle_color),
+            capitalizeWord(v.vehicle_make),
+            capitalizeWord(v.vehicle_model)
+        ].filter(Boolean);
+        const specsText = specsParts.length > 0 ? specsParts.join(' ') : 'Vehicle details unavailable';
+        const specsEsc = escapeHtml(specsText);
+        const lastSeenEsc = escapeHtml(v.last_seen || '---');
+
+        // At most ONE status pill per card: manual tag takes precedence, else By-Law 50 Review
+        let statusPillHtml = '';
+        if (v.tag_category) {
+            const cat = String(v.tag_category).toUpperCase();
+            const catClass = `tag-${cat.toLowerCase().replace(/[^a-z0-9_]/g, '')}`;
+            const catLabel = cat.replace(/_/g, ' ');
+            const notesTitle = v.tag_notes ? ` title="${escapeHtml(v.tag_notes)}"` : '';
+            statusPillHtml = `<span class="vehicle-tag-pill ${catClass}"${notesTitle}>${escapeHtml(catLabel)}</span>`;
+        } else if (isBylawReview) {
+            statusPillHtml = `<span class="bylaw-review-pill" title="${bylawReasonEsc}"><i class="fa-solid fa-scale-balanced"></i> By-Law 50 Review</span>`;
+        }
+
+        const safeFileId = v.latest_file_id ? encodeURIComponent(v.latest_file_id) : '';
+        const thumbHtml = v.latest_file_id
+            ? `<div class="vehicle-thumbnail top-vehicle-thumb"><img src="/api/media/thumbnail/${safeFileId}" alt="Vehicle ${plateEsc}" loading="lazy"></div>`
+            : `<div class="vehicle-thumbnail top-vehicle-thumb no-image"><i class="fa-solid fa-car"></i></div>`;
+
+        const visitLabel = visits === 1 ? 'visit' : 'visits';
+        const sightingLabel = sightings === 1 ? '1 sighting' : `${sightings} sightings`;
+        const daysLabel = daysCount === 1 ? '1 day' : `${daysCount} days`;
+
+        html += `
+            <article class="top-vehicle-card ${isActiveFilter ? 'active-filter' : ''}" data-plate="${plateEsc}" role="button" tabindex="0" aria-pressed="${isActiveFilter ? 'true' : 'false'}" title="Tap or click to filter the full sightings list for ${plateEsc}">
+                <div class="top-vehicle-main">
+                    <span class="rank-badge ${rankClass}">#${rank}</span>
+                    ${thumbHtml}
+                    <div class="top-vehicle-info">
+                        <div class="top-vehicle-plate-row">
+                            <span class="plate-badge">${plateEsc}</span>
+                            ${statusPillHtml}
+                        </div>
+                        <div class="top-vehicle-specs">${specsEsc}</div>
+                        <div class="top-vehicle-meta">
+                            <span><i class="fa-regular fa-clock"></i> Last: ${lastSeenEsc}</span>
+                            <span><i class="fa-solid fa-camera"></i> ${sightingLabel}</span>
+                            <span><i class="fa-regular fa-calendar-days"></i> ${daysLabel}</span>
+                        </div>
+                    </div>
+                    <div class="top-vehicle-count">
+                        <span class="occurrence-number">${visits}</span>
+                        <span class="occurrence-label">${visitLabel}</span>
+                    </div>
+                </div>
+                <div class="occurrence-bar-track" aria-hidden="true">
+                    <div class="occurrence-bar-fill" style="width: ${barPct}%;"></div>
+                </div>
+            </article>
+        `;
+    });
+
+    dom.topVehiclesList.innerHTML = html;
+
+    // Clicking or tapping anywhere on a vehicle card filters the full sightings list to that car
+    dom.topVehiclesList.querySelectorAll('.top-vehicle-card').forEach(card => {
+        const triggerFilter = () => {
+            const plate = card.dataset.plate || '';
+            filterByTopVehiclePlate(plate);
+        };
+        card.addEventListener('click', () => {
+            triggerFilter();
+        });
+        card.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                triggerFilter();
+            }
+        });
+    });
+
+    updateTopVehicleActiveHighlight();
+}
+
+function filterByTopVehiclePlate(plate) {
+    const cleanPlate = (plate || '').trim();
+    if (!cleanPlate) return;
+
+    const currentNorm = (state.searchQuery || '').replace(/\s+/g, '').toUpperCase();
+    const targetNorm = cleanPlate.replace(/\s+/g, '').toUpperCase();
+    const isClearing = currentNorm === targetNorm;
+
+    if (isClearing) {
+        // Clicking the already-active plate clears the filter
+        dom.searchPlate.value = '';
+        state.searchQuery = '';
+    } else {
+        dom.searchPlate.value = cleanPlate;
+        state.searchQuery = cleanPlate;
+    }
+
+    updateTopVehicleActiveHighlight();
+    fetchDetections();
+
+    if (!isClearing && dom.detectionsSection) {
+        dom.detectionsSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+}
+
+function updateTopVehicleActiveHighlight() {
+    const currentQuery = (state.searchQuery || '').trim();
+    const currentNorm = currentQuery.replace(/\s+/g, '').toUpperCase();
+    let matchedPlate = '';
+
+    if (dom.topVehiclesList) {
+        dom.topVehiclesList.querySelectorAll('.top-vehicle-card').forEach(card => {
+            const cardPlate = card.dataset.plate || '';
+            const isMatch = Boolean(currentNorm && cardPlate.replace(/\s+/g, '').toUpperCase() === currentNorm);
+            card.classList.toggle('active-filter', isMatch);
+            card.setAttribute('aria-pressed', isMatch ? 'true' : 'false');
+            if (isMatch) matchedPlate = cardPlate;
+        });
+    }
+
+    if (dom.topVehiclesFilterHint && dom.activeFilterPlate) {
+        if (currentQuery) {
+            dom.activeFilterPlate.textContent = matchedPlate || currentQuery.toUpperCase();
+            if (dom.activeFilterCount) {
+                const count = state.detections.length;
+                dom.activeFilterCount.textContent = `· ${count} ${count === 1 ? 'sighting' : 'sightings'}`;
+            }
+            dom.topVehiclesFilterHint.classList.remove('hidden');
+        } else {
+            dom.topVehiclesFilterHint.classList.add('hidden');
+        }
+    }
+}
+
+function openVehicleSnapshotModal(fileId, plate, vehicleSpecs, lastSeen) {
+    if (!fileId) return;
+    resetImageZoom();
+
+    dom.modalPlate.innerText = plate || 'UNKNOWN';
+    dom.modalConfidence.innerText = 'Latest Snapshot';
+    dom.modalConfidence.className = '';
+    dom.modalVehicle.innerText = vehicleSpecs || '---';
+    dom.modalTimestamp.innerText = lastSeen || '---';
+
+    dom.imageModal.classList.add('active');
+    dom.modalLoading.style.display = 'block';
+    dom.modalImage.style.opacity = '0';
+    dom.modalImage.src = `/api/media/full/${encodeURIComponent(fileId)}`;
+
+    dom.modalImage.onload = () => {
+        dom.modalLoading.style.display = 'none';
+        dom.modalImage.style.opacity = '1';
+        dom.modalImage.style.transition = 'opacity 0.3s ease';
+    };
+
+    dom.modalImage.onerror = () => {
+        dom.modalLoading.style.display = 'none';
+        dom.modalImage.alt = 'Failed to load high-resolution image.';
+    };
+}
+
 // --- DATA FETCHING & RENDER ---
 
 async function fetchDetections() {
@@ -774,6 +1095,7 @@ async function fetchDetections() {
         state.originalDetections = data;
         sortDetections();
         renderTableBody();
+        updateTopVehicleActiveHighlight();
     } catch (e) {
         console.error('Failed to load database logs:', e);
         dom.tableBody.innerHTML = `<tr><td colspan="${state.visibleColumns.length + 2}" class="text-center" style="color: var(--color-danger);"><i class="fa-solid fa-circle-xmark"></i> Failed to query database logs.</td></tr>`;

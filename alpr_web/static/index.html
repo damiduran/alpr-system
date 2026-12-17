@@ -198,8 +198,49 @@
                     </div>
                 </section>
 
+                <!-- Top Vehicle Occurrences Section (7d / 15d / 30d / 60d / 90d / All Time) -->
+                <section id="top-vehicles-section" class="top-vehicles-panel glass" aria-label="Most frequent vehicles">
+                    <div class="top-vehicles-header">
+                        <div class="top-vehicles-title-group">
+                            <h3><i class="fa-solid fa-ranking-star"></i> Most Frequent Vehicles</h3>
+                            <p id="top-vehicles-summary" class="top-vehicles-subtitle">Loading occurrence rankings...</p>
+                        </div>
+                        <div class="top-vehicles-controls">
+                            <div id="top-vehicles-timeframes" class="timeframe-switcher" role="tablist" aria-label="Occurrence timeframe">
+                                <button type="button" class="timeframe-btn" data-window="7d" role="tab" aria-selected="false">7 Days</button>
+                                <button type="button" class="timeframe-btn" data-window="15d" role="tab" aria-selected="false">15 Days</button>
+                                <button type="button" class="timeframe-btn active" data-window="30d" role="tab" aria-selected="true">30 Days</button>
+                                <button type="button" class="timeframe-btn" data-window="60d" role="tab" aria-selected="false">60 Days</button>
+                                <button type="button" class="timeframe-btn" data-window="90d" role="tab" aria-selected="false">90 Days</button>
+                                <button type="button" class="timeframe-btn" data-window="all" role="tab" aria-selected="false">All Time</button>
+                            </div>
+                            <button type="button" id="toggle-top-vehicles-btn" class="btn btn-glass btn-icon-toggle" aria-expanded="true" aria-label="Toggle frequent vehicles panel" title="Collapse / expand">
+                                <i class="fa-solid fa-chevron-up"></i>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div id="top-vehicles-body" class="top-vehicles-body">
+                        <div id="top-vehicles-list" class="top-vehicles-grid">
+                            <div class="top-vehicles-empty">Loading occurrence rankings...</div>
+                        </div>
+                    </div>
+                </section>
+
                 <!-- Data Table Card (Desktop Table + Mobile Touch Cards) -->
-                <section class="table-container glass">
+                <section id="detections-section" class="table-container glass">
+                    <div id="top-vehicles-filter-hint" class="table-filter-banner hidden" role="status" aria-live="polite">
+                        <div class="table-filter-status">
+                            <span class="filter-status-pill"><i class="fa-solid fa-filter"></i> Filtered</span>
+                            <span class="filter-status-text">
+                                Sightings list filtered by plate <strong id="active-filter-plate" class="plate-badge"></strong>
+                                <span id="active-filter-count" class="filter-count-muted"></span>
+                            </span>
+                        </div>
+                        <button type="button" id="clear-top-filter-btn" class="btn btn-secondary btn-sm clear-filter-btn">
+                            <i class="fa-solid fa-xmark"></i> <span>Clear Filter</span>
+                        </button>
+                    </div>
                     <table id="detections-table">
                         <thead>
                             <tr id="table-headers">

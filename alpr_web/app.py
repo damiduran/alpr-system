@@ -4,7 +4,7 @@ import sqlite3
 from datetime import timedelta
 import requests
 from flask import Flask, request, jsonify, session, send_file, redirect, url_for
-from alpr_data.db_manager import DBManager, VALID_ROLES, VALID_TAG_CATEGORIES
+from alpr_data.db_manager import DBManager, VALID_ROLES, VALID_TAG_CATEGORIES, normalize_tag_category
 from alpr_data.backup_manager import R2BackupManager, is_r2_configured, get_r2_status
 from PIL import Image
 
@@ -428,7 +428,7 @@ def list_tags_api():
 def upsert_tag_api():
     data = request.get_json(silent=True) or {}
     plate = (data.get('plate_number') or '').strip().upper()
-    category = (data.get('category') or '').strip().upper()
+    category = normalize_tag_category(data.get('category') or '')
     notes = (data.get('notes') or '').strip()
     alert_on_sighting = data.get('alert_on_sighting')
     if not plate:
@@ -485,7 +485,85 @@ def admin_trigger_backup():
         return jsonify({"error": f"Backup failed: {exc}"}), 500
 
 
-# --- DETECTIONS API ---
+# --- DETECTIONS & ANALYTICS API ---
+
+TOP_VEHICLE_WINDOWS = {
+    "7d": ("7d", 7),
+    "7": ("7d", 7),
+    "15d": ("15d", 15),
+    "15": ("15d", 15),
+    "30d": ("30d", 30),
+    "30": ("30d", 30),
+    "60d": ("60d", 60),
+    "60": ("60d", 60),
+    "90d": ("90d", 90),
+    "90": ("90d", 90),
+    "all": ("all", None),
+}
+
+
+@app.route('/api/analytics/top-vehicles', methods=['GET'])
+@login_required
+def get_top_vehicles_api():
+    raw_window = (request.args.get('window', '30d') or '30d').strip().lower()
+    if raw_window not in TOP_VEHICLE_WINDOWS:
+        return jsonify({
+            "error": "Invalid window parameter. Expected '7d', '15d', '30d', '60d', '90d', or 'all'."
+        }), 400
+
+    canonical_window, days = TOP_VEHICLE_WINDOWS[raw_window]
+
+    raw_limit = (request.args.get('limit', '10') or '10').strip()
+    try:
+        limit = max(1, min(int(raw_limit), 50))
+    except ValueError:
+        return jsonify({"error": "Invalid limit parameter. Expected an integer between 1 and 50."}), 400
+
+    raw_min_visits = (request.args.get('min_visits', '2') or '2').strip()
+    try:
+        min_visits = max(1, min(int(raw_min_visits), 50))
+    except ValueError:
+        return jsonify({"error": "Invalid min_visits parameter. Expected an integer between 1 and 50."}), 400
+
+    result = db.get_top_vehicles(days=days, limit=limit, min_visits=min_visits)
+    vehicles = []
+    for item in result.get("vehicles", []):
+        image_path = item.get("latest_image_path") or ""
+        latest_file_id = os.path.basename(image_path).replace('.jpg', '') if image_path else None
+        vehicles.append({
+            "rank": item.get("rank"),
+            "plate_number": item.get("plate_number"),
+            "visit_count": item.get("visit_count"),
+            "sighting_count": item.get("sighting_count"),
+            "distinct_days": item.get("distinct_days"),
+            "max_visits_in_7d": item.get("max_visits_in_7d"),
+            "max_visits_in_30d": item.get("max_visits_in_30d"),
+            "bylaw_50_review": bool(item.get("bylaw_50_review")),
+            "bylaw_50_reason": item.get("bylaw_50_reason") or "",
+            "first_seen": item.get("first_seen"),
+            "last_seen": item.get("last_seen"),
+            "vehicle_color": item.get("vehicle_color"),
+            "vehicle_make": item.get("vehicle_make"),
+            "vehicle_model": item.get("vehicle_model"),
+            "tag_category": item.get("tag_category"),
+            "tag_notes": item.get("tag_notes"),
+            "alert_on_sighting": item.get("alert_on_sighting"),
+            "latest_detection_id": item.get("latest_detection_id"),
+            "latest_file_id": latest_file_id,
+        })
+
+    return jsonify({
+        "window": canonical_window,
+        "days": result.get("days"),
+        "cutoff_date": result.get("cutoff_date"),
+        "min_visits": result.get("min_visits", min_visits),
+        "visit_window_hours": result.get("visit_window_hours", 12),
+        "total_sightings": result.get("total_sightings", 0),
+        "unique_vehicles": result.get("unique_vehicles", 0),
+        "featured_vehicles": result.get("featured_vehicles", len(vehicles)),
+        "vehicles": vehicles,
+    })
+
 
 @app.route('/api/detections', methods=['GET'])
 @login_required

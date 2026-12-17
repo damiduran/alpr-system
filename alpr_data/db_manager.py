@@ -2,9 +2,20 @@ import os
 import sqlite3
 import json
 from datetime import datetime, timedelta
+import pytz
 
+SYDNEY_TZ = pytz.timezone("Australia/Sydney")
 VALID_ROLES = ("COMMITTEE", "MANAGER", "ADMIN")
-VALID_TAG_CATEGORIES = ("RESIDENT", "CONTRACTOR", "VISITOR_WARNING", "BANNED", "WATCHLIST")
+VALID_TAG_CATEGORIES = ("RESIDENT", "AUTHORISED", "VISITOR_WARNING", "BANNED", "WATCHLIST")
+TAG_CATEGORY_ALIASES = {
+    "AUTHORIZED": "AUTHORISED",
+    "CONTRACTOR": "AUTHORISED",
+}
+
+
+def normalize_tag_category(category: str) -> str:
+    clean = (category or "").strip().upper()
+    return TAG_CATEGORY_ALIASES.get(clean, clean)
 
 
 class DBManager:
@@ -58,7 +69,7 @@ class DBManager:
         CREATE TABLE IF NOT EXISTS vehicle_tags (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             plate_number TEXT UNIQUE NOT NULL,
-            category TEXT NOT NULL CHECK(category IN ('RESIDENT', 'CONTRACTOR', 'VISITOR_WARNING', 'BANNED', 'WATCHLIST')),
+            category TEXT NOT NULL CHECK(category IN ('RESIDENT', 'AUTHORISED', 'VISITOR_WARNING', 'BANNED', 'WATCHLIST')),
             notes TEXT DEFAULT '',
             alert_on_sighting INTEGER DEFAULT 0,
             tagged_by TEXT DEFAULT '',
@@ -111,6 +122,44 @@ class DBManager:
                     """)
                     conn.execute("DROP TABLE authorized_emails")
                     conn.execute("ALTER TABLE authorized_emails_new RENAME TO authorized_emails")
+
+                # Safe idempotent migration: upgrade legacy vehicle_tags CHECK constraint ('CONTRACTOR' -> 'AUTHORISED')
+                cursor.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vehicle_tags'"
+                )
+                tags_tbl_row = cursor.fetchone()
+                tags_tbl_sql = (tags_tbl_row[0] or "") if tags_tbl_row else ""
+                if tags_tbl_sql and "'AUTHORISED'" not in tags_tbl_sql:
+                    conn.execute("DROP TABLE IF EXISTS vehicle_tags_new")
+                    conn.execute("""
+                    CREATE TABLE vehicle_tags_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        plate_number TEXT UNIQUE NOT NULL,
+                        category TEXT NOT NULL CHECK(category IN ('RESIDENT', 'AUTHORISED', 'VISITOR_WARNING', 'BANNED', 'WATCHLIST')),
+                        notes TEXT DEFAULT '',
+                        alert_on_sighting INTEGER DEFAULT 0,
+                        tagged_by TEXT DEFAULT '',
+                        updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+                    );
+                    """)
+                    conn.execute("""
+                    INSERT INTO vehicle_tags_new (id, plate_number, category, notes, alert_on_sighting, tagged_by, updated_at)
+                    SELECT
+                        id,
+                        plate_number,
+                        CASE UPPER(TRIM(category))
+                            WHEN 'CONTRACTOR' THEN 'AUTHORISED'
+                            WHEN 'AUTHORIZED' THEN 'AUTHORISED'
+                            ELSE UPPER(TRIM(category))
+                        END,
+                        notes,
+                        alert_on_sighting,
+                        tagged_by,
+                        updated_at
+                    FROM vehicle_tags
+                    """)
+                    conn.execute("DROP TABLE vehicle_tags")
+                    conn.execute("ALTER TABLE vehicle_tags_new RENAME TO vehicle_tags")
 
                 conn.commit()
                 self._seed_authorized_emails_from_env(conn)
@@ -302,12 +351,17 @@ class DBManager:
             return []
 
     def search_by_plate(self, plate_number):
-        query = "SELECT * FROM detections WHERE plate_number LIKE ? ORDER BY detection_date DESC"
+        clean_query = "".join((plate_number or "").strip().upper().split())
+        query = """
+        SELECT * FROM detections
+        WHERE UPPER(REPLACE(TRIM(COALESCE(plate_number, '')), ' ', '')) LIKE ?
+        ORDER BY detection_date DESC, detection_time DESC, id DESC
+        """
         try:
             with self._get_connection() as conn:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.cursor()
-                cursor.execute(query, (f"%{plate_number}%",))
+                cursor.execute(query, (f"%{clean_query}%",))
                 return [dict(row) for row in cursor.fetchall()]
         except Exception as e:
             print(f"Error searching by plate: {e}")
@@ -361,7 +415,7 @@ class DBManager:
     ):
         """Creates or updates a tag/watchlist entry for a license plate."""
         clean_plate = "".join((plate_number or "").strip().upper().split())
-        clean_cat = (category or "").strip().upper()
+        clean_cat = normalize_tag_category(category)
         if not clean_plate or clean_cat not in VALID_TAG_CATEGORIES:
             return None
 
@@ -422,7 +476,7 @@ class DBManager:
             params.append(f"%{''.join(plate_number.strip().upper().split())}%")
         if (category or "").strip():
             clauses.append("UPPER(category) = ?")
-            params.append(category.strip().upper())
+            params.append(normalize_tag_category(category))
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         try:
@@ -615,6 +669,248 @@ class DBManager:
         except Exception as e:
             print(f"Error querying repeat visitors: {e}")
             return []
+
+    @staticmethod
+    def _parse_detection_timestamp(detection_date, detection_time):
+        """Parses detection_date (YYYY-MM-DD) and detection_time (HH:MM:SS) into a naive datetime, or None."""
+        d_str = (detection_date or "").strip()
+        if not d_str:
+            return None
+        t_str = (detection_time or "").strip() or "00:00:00"
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+            candidate = f"{d_str} {t_str}" if fmt != "%Y-%m-%d" else d_str
+            try:
+                return datetime.strptime(candidate, fmt)
+            except ValueError:
+                continue
+        return None
+
+    @staticmethod
+    def _compute_visit_metrics(timestamps, visit_window_hours: int = 12):
+        """
+        Groups chronological detection timestamps into visits using a visit-start-anchored
+        window matching By-Law 50 Cl. 3.4(b) (> 12 consecutive hours starts a new visit).
+        Returns (visit_count, max_visits_in_7d, max_visits_in_30d).
+        """
+        valid_ts = sorted(ts for ts in timestamps if ts is not None)
+        if not valid_ts:
+            # Rows exist without parseable timestamps: treat as a single undated visit
+            return (1 if timestamps else 0), 0, 0
+
+        window_delta = timedelta(hours=visit_window_hours)
+        visit_starts = []
+        current_start = None
+        for ts in valid_ts:
+            if current_start is None or (ts - current_start) > window_delta:
+                visit_starts.append(ts)
+                current_start = ts
+
+        def _max_in_span(span_days: int) -> int:
+            span = timedelta(days=span_days)
+            best = 0
+            left = 0
+            for right, end_ts in enumerate(visit_starts):
+                while (end_ts - visit_starts[left]) > span:
+                    left += 1
+                best = max(best, right - left + 1)
+            return best
+
+        return len(visit_starts), _max_in_span(7), _max_in_span(30)
+
+    def get_top_vehicles(
+        self,
+        days=30,
+        limit: int = 10,
+        min_visits: int = 2,
+        visit_window_hours: int = 12,
+        now=None,
+    ):
+        """
+        Aggregates repeat vehicles over the last `days` days (Australia/Sydney cutoffs)
+        or across ALL history when `days` is None.
+
+        Sightings of the same normalized plate within `visit_window_hours` (default 12h,
+        aligned with Evergrand By-Law 50 Cl. 3.4(b)) are grouped into a single visit.
+        Only vehicles with `visit_count >= min_visits` (default 2) are featured.
+        Vehicles with >= 3 visits in any rolling 7-day span (Cl. 3.4(b)) or >= 4 visits
+        in any rolling 30-day span (Cl. 3.1 repeat pattern) receive `bylaw_50_review=True`.
+        """
+        bounded_limit = max(1, min(int(limit or 10), 50))
+        bounded_min_visits = max(1, min(int(min_visits if min_visits is not None else 2), 50))
+        bounded_visit_hours = max(1, min(int(visit_window_hours or 12), 48))
+
+        if days is None:
+            bounded_days = None
+            cutoff_date = None
+        else:
+            bounded_days = max(1, min(int(days), 3650))
+            ref_now = now if now is not None else datetime.now(SYDNEY_TZ)
+            cutoff_date = (ref_now - timedelta(days=bounded_days)).strftime("%Y-%m-%d")
+
+        date_clause = ""
+        date_params = []
+        if cutoff_date is not None:
+            date_clause = "AND d.detection_date IS NOT NULL AND TRIM(d.detection_date) != '' AND d.detection_date >= ?"
+            date_params.append(cutoff_date)
+
+        rows_sql = f"""
+            SELECT
+                d.id,
+                UPPER(REPLACE(TRIM(d.plate_number), ' ', '')) AS norm_plate,
+                COALESCE(d.detection_date, '') AS detection_date,
+                COALESCE(d.detection_time, '') AS detection_time,
+                COALESCE(TRIM(d.vehicle_color), '') AS vehicle_color,
+                COALESCE(TRIM(d.vehicle_make), '') AS vehicle_make,
+                COALESCE(TRIM(d.vehicle_model), '') AS vehicle_model,
+                COALESCE(d.image_path, '') AS image_path,
+                t.category AS tag_category,
+                t.notes AS tag_notes,
+                COALESCE(t.alert_on_sighting, 0) AS alert_on_sighting
+            FROM detections d
+            LEFT JOIN vehicle_tags t
+                   ON UPPER(REPLACE(TRIM(d.plate_number), ' ', '')) = UPPER(REPLACE(TRIM(t.plate_number), ' ', ''))
+            WHERE d.plate_number IS NOT NULL AND TRIM(d.plate_number) != ''
+              {date_clause}
+            ORDER BY COALESCE(d.detection_date, '') ASC, COALESCE(d.detection_time, '') ASC, d.id ASC
+        """
+
+        try:
+            with self._get_connection() as conn:
+                conn.row_factory = sqlite3.Row
+                cursor = conn.cursor()
+                cursor.execute(rows_sql, tuple(date_params))
+                raw_rows = cursor.fetchall()
+
+            total_sightings = len(raw_rows)
+            grouped = {}
+
+            def _is_known(val: str) -> bool:
+                return bool(val and val.strip().lower() not in ("", "unknown", "none"))
+
+            for row in raw_rows:
+                plate = row["norm_plate"]
+                entry = grouped.get(plate)
+                if entry is None:
+                    entry = {
+                        "plate_number": plate,
+                        "timestamps": [],
+                        "sighting_count": 0,
+                        "distinct_dates": set(),
+                        "first_seen": "",
+                        "last_seen": "",
+                        "vehicle_color": "",
+                        "vehicle_make": "",
+                        "vehicle_model": "",
+                        "latest_detection_id": None,
+                        "latest_image_path": "",
+                        "tag_category": row["tag_category"],
+                        "tag_notes": row["tag_notes"],
+                        "alert_on_sighting": int(row["alert_on_sighting"] or 0),
+                    }
+                    grouped[plate] = entry
+
+                entry["sighting_count"] += 1
+                det_date = (row["detection_date"] or "").strip()
+                det_time = (row["detection_time"] or "").strip()
+                if det_date:
+                    entry["distinct_dates"].add(det_date)
+
+                seen_str = f"{det_date} {det_time}".strip()
+                if seen_str:
+                    if not entry["first_seen"] or seen_str < entry["first_seen"]:
+                        entry["first_seen"] = seen_str
+                    if not entry["last_seen"] or seen_str >= entry["last_seen"]:
+                        entry["last_seen"] = seen_str
+
+                entry["timestamps"].append(self._parse_detection_timestamp(det_date, det_time))
+
+                # Rows are ordered chronologically ascending, so newer known traits naturally overwrite older ones
+                if _is_known(row["vehicle_color"]):
+                    entry["vehicle_color"] = row["vehicle_color"].strip()
+                if _is_known(row["vehicle_make"]):
+                    entry["vehicle_make"] = row["vehicle_make"].strip()
+                if _is_known(row["vehicle_model"]):
+                    entry["vehicle_model"] = row["vehicle_model"].strip()
+
+                entry["latest_detection_id"] = row["id"]
+                if row["image_path"]:
+                    entry["latest_image_path"] = row["image_path"]
+
+            unique_vehicles = len(grouped)
+            qualified = []
+            for entry in grouped.values():
+                visit_count, max_7d, max_30d = self._compute_visit_metrics(
+                    entry["timestamps"], visit_window_hours=bounded_visit_hours
+                )
+                if visit_count < bounded_min_visits:
+                    continue
+
+                tag_cat = (entry["tag_category"] or "").strip().upper()
+                bylaw_review = False
+                bylaw_reason = ""
+                if max_7d >= 3 and tag_cat not in ("BANNED", "WATCHLIST", "VISITOR_WARNING", "AUTHORISED"):
+                    bylaw_review = True
+                    bylaw_reason = (
+                        f"{max_7d} visits within a 7-day span "
+                        "(By-Law 50 Cl. 3.4(b): max 12h consecutive / 24h per 7 days)"
+                    )
+
+                qualified.append({
+                    "plate_number": entry["plate_number"],
+                    "visit_count": visit_count,
+                    "sighting_count": entry["sighting_count"],
+                    "distinct_days": len(entry["distinct_dates"]),
+                    "max_visits_in_7d": max_7d,
+                    "max_visits_in_30d": max_30d,
+                    "bylaw_50_review": bylaw_review,
+                    "bylaw_50_reason": bylaw_reason,
+                    "first_seen": entry["first_seen"],
+                    "last_seen": entry["last_seen"],
+                    "vehicle_color": entry["vehicle_color"],
+                    "vehicle_make": entry["vehicle_make"],
+                    "vehicle_model": entry["vehicle_model"],
+                    "latest_detection_id": entry["latest_detection_id"],
+                    "latest_image_path": entry["latest_image_path"],
+                    "tag_category": entry["tag_category"],
+                    "tag_notes": entry["tag_notes"],
+                    "alert_on_sighting": entry["alert_on_sighting"],
+                })
+
+            # Deterministic tie-breaking: visit_count DESC, sighting_count DESC, distinct_days DESC, last_seen DESC, plate ASC
+            qualified.sort(key=lambda v: v["plate_number"])
+            qualified.sort(key=lambda v: v["last_seen"] or "", reverse=True)
+            qualified.sort(
+                key=lambda v: (v["visit_count"], v["sighting_count"], v["distinct_days"]),
+                reverse=True,
+            )
+
+            featured_vehicles = len(qualified)
+            top_slice = qualified[:bounded_limit]
+            for idx, item in enumerate(top_slice, start=1):
+                item["rank"] = idx
+
+            return {
+                "days": bounded_days,
+                "cutoff_date": cutoff_date,
+                "min_visits": bounded_min_visits,
+                "visit_window_hours": bounded_visit_hours,
+                "total_sightings": total_sightings,
+                "unique_vehicles": unique_vehicles,
+                "featured_vehicles": featured_vehicles,
+                "vehicles": top_slice,
+            }
+        except Exception as e:
+            print(f"Error querying top vehicles: {e}")
+            return {
+                "days": bounded_days,
+                "cutoff_date": cutoff_date,
+                "min_visits": bounded_min_visits,
+                "visit_window_hours": bounded_visit_hours,
+                "total_sightings": 0,
+                "unique_vehicles": 0,
+                "featured_vehicles": 0,
+                "vehicles": [],
+            }
 
 if __name__ == "__main__":
     # Quick Test

@@ -10,7 +10,7 @@ import sqlite3
 from contextlib import closing
 from mcp.server import MCPServer
 
-from alpr_data.db_manager import DBManager, VALID_TAG_CATEGORIES
+from alpr_data.db_manager import DBManager, VALID_TAG_CATEGORIES, normalize_tag_category
 
 # Initialize the High-Level MCP Server
 server = MCPServer("ALPR-System-MCP-Server")
@@ -252,7 +252,7 @@ def get_repeat_visitors(days: int = 30, min_sightings: int = 2, limit: int = 15)
 @server.tool(
     name="get_vehicle_tags",
     description=(
-        "List vehicle tags and watchlist entries (RESIDENT, CONTRACTOR, VISITOR_WARNING, BANNED, WATCHLIST), "
+        "List vehicle tags and watchlist entries (RESIDENT, AUTHORISED, VISITOR_WARNING, BANNED, WATCHLIST), "
         "optionally filtered by plate number or category."
     ),
 )
@@ -281,7 +281,7 @@ def get_vehicle_tags(plate_number: str = "", category: str = "") -> str:
     name="tag_vehicle",
     description=(
         "Create or update a tag/watchlist record for a license plate in ALPR. "
-        "Valid categories: RESIDENT, CONTRACTOR, VISITOR_WARNING, BANNED, WATCHLIST. "
+        "Valid categories: RESIDENT, AUTHORISED, VISITOR_WARNING, BANNED, WATCHLIST. "
         "BANNED and WATCHLIST tags automatically trigger real-time Admin Telegram alerts on future sightings."
     ),
 )
@@ -294,7 +294,7 @@ def tag_vehicle(
 ) -> str:
     """Tag or watchlist a vehicle plate in ALPR's persistent SQLite ledger."""
     try:
-        clean_cat = (category or "").strip().upper()
+        clean_cat = normalize_tag_category(category)
         if clean_cat not in VALID_TAG_CATEGORIES:
             return f"Invalid category '{category}'. Must be one of: {', '.join(VALID_TAG_CATEGORIES)}."
 

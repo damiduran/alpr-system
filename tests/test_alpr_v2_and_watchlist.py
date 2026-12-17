@@ -161,6 +161,39 @@ class TestALPRv2AnalyticsAndWatchlist(unittest.TestCase):
         res_del = self.client.delete("/api/tags?plate_number=TEST1")
         self.assertEqual(res_del.status_code, 200)
 
+    def test_authorised_tag_alias_and_legacy_contractor_migration(self):
+        import sqlite3
+
+        legacy_db_path = str(Path(self.tmp_dir.name) / "legacy_contractor.db")
+        with sqlite3.connect(legacy_db_path) as conn:
+            conn.execute("""
+                CREATE TABLE vehicle_tags (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plate_number TEXT UNIQUE NOT NULL,
+                    category TEXT NOT NULL CHECK(category IN ('RESIDENT', 'CONTRACTOR', 'VISITOR_WARNING', 'BANNED', 'WATCHLIST')),
+                    notes TEXT DEFAULT '',
+                    alert_on_sighting INTEGER DEFAULT 0,
+                    tagged_by TEXT DEFAULT '',
+                    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            conn.execute(
+                "INSERT INTO vehicle_tags (plate_number, category, notes) VALUES (?, ?, ?)",
+                ("CON123", "CONTRACTOR", "Legacy contractor entry"),
+            )
+            conn.commit()
+
+        migrated = DBManager(db_path=legacy_db_path)
+        tag = migrated.get_vehicle_tag("CON123")
+        self.assertIsNotNone(tag)
+        self.assertEqual(tag["category"], "AUTHORISED")
+
+        # US spelling alias AUTHORIZED normalizes to AUTHORISED
+        saved = migrated.upsert_vehicle_tag("AUTH99", "AUTHORIZED", notes="BM-approved visitor")
+        self.assertIsNotNone(saved)
+        self.assertEqual(saved["category"], "AUTHORISED")
+        self.assertEqual(saved["alert_on_sighting"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,11 @@
 import os
 import time
 import csv
+import hashlib
+import hmac
 import threading
 import pytz
+from collections import deque
 from queue import Queue
 from datetime import datetime
 from alpr_messaging.telegram_bot import TelegramBot
@@ -13,7 +16,23 @@ from alpr_data.backup_manager import R2BackupManager, is_r2_configured, get_r2_s
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DOWNLOAD_DIR = os.path.join(BASE_DIR, 'data', 'downloads')
 
-def run_web_server(port, health_provider=None):
+
+def derive_webhook_secret(bot_token: str = "") -> str:
+    """
+    Returns TELEGRAM_WEBHOOK_SECRET if explicitly configured, otherwise derives a
+    deterministic 48-char hex secret from TELEGRAM_TOKEN (valid for Telegram's
+    X-Telegram-Bot-Api-Secret-Token header across restarts).
+    """
+    explicit = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
+    if explicit:
+        return explicit
+    token = (bot_token or os.getenv("TELEGRAM_TOKEN", "")).strip()
+    if not token or token == "None":
+        return ""
+    return hmac.new(token.encode("utf-8"), b"alpr-telegram-webhook-v1", hashlib.sha256).hexdigest()[:48]
+
+
+def run_web_server(port, health_provider=None, webhook_handler=None, webhook_secret=None):
     print(f"--- [SYSTEM] Starting Unified ASGI Server (Flask + MCP) on port {port} ---", flush=True)
     import uvicorn
     from starlette.applications import Starlette
@@ -23,6 +42,10 @@ def run_web_server(port, health_provider=None):
 
     if health_provider is not None:
         flask_app.config['AGENT_HEALTH_FN'] = health_provider
+    if webhook_handler is not None:
+        flask_app.config['TELEGRAM_WEBHOOK_HANDLER'] = webhook_handler
+    if webhook_secret:
+        flask_app.config['TELEGRAM_WEBHOOK_SECRET'] = webhook_secret
     
     # Create the root Starlette application
     asgi_app = Starlette()
@@ -72,6 +95,42 @@ class ALPRAgent:
         self.poller_stall_warn_seconds = int(os.getenv("POLLER_STALL_WARN_SECONDS", "120"))
         self.poller_stall_exit_seconds = int(os.getenv("POLLER_STALL_EXIT_SECONDS", "300"))
 
+        # Event-driven Telegram webhook mode (enabled automatically when PUBLIC_WEBHOOK_BASE_URL is set)
+        self.public_webhook_base_url = os.getenv("PUBLIC_WEBHOOK_BASE_URL", "").strip().rstrip("/")
+        self.use_webhook = bool(self.public_webhook_base_url)
+        self.webhook_url = f"{self.public_webhook_base_url}/api/telegram/webhook" if self.use_webhook else ""
+        self.webhook_secret = derive_webhook_secret() if self.use_webhook else ""
+        self.webhook_registered = False
+        self.last_webhook_at = None
+        self._seen_update_ids = deque(maxlen=500)
+        self._dedup_lock = threading.Lock()
+
+    def enqueue_webhook_update(self, update: dict) -> dict:
+        """Thread-safe deduplicated handoff from Flask webhook route to the worker queue."""
+        update_id = update.get("update_id")
+        if update_id is not None:
+            with self._dedup_lock:
+                if update_id in self._seen_update_ids:
+                    return {"status": "duplicate"}
+                self._seen_update_ids.append(update_id)
+        self.last_webhook_at = time.monotonic()
+        self.queue.put(update)
+        return {"status": "queued"}
+
+    def register_webhook(self) -> bool:
+        """Registers the live HTTPS webhook endpoint with Telegram Bot API."""
+        if not self.use_webhook or not self.webhook_url:
+            return False
+        if not self.webhook_secret:
+            self.webhook_secret = derive_webhook_secret(getattr(self.bot, "token", ""))
+        ok = self.bot.set_webhook(
+            self.webhook_url,
+            secret_token=self.webhook_secret,
+            drop_pending_updates=False,
+        )
+        self.webhook_registered = bool(ok)
+        return self.webhook_registered
+
     def poller(self):
         print("--- [THREADS] Polling thread active. ---", flush=True)
         while self.running:
@@ -100,9 +159,26 @@ class ALPRAgent:
             self.queue.task_done()
 
     def get_health_status(self) -> dict:
+        worker_alive = bool(self._worker_thread and self._worker_thread.is_alive())
+        if self.use_webhook:
+            healthy = self.running and worker_alive and self.webhook_registered
+            seconds_since_webhook = (
+                round(time.monotonic() - self.last_webhook_at, 1)
+                if self.last_webhook_at is not None
+                else None
+            )
+            return {
+                "status": "ok" if healthy else "degraded",
+                "agent_attached": True,
+                "mode": "webhook",
+                "webhook_registered": self.webhook_registered,
+                "worker_alive": worker_alive,
+                "seconds_since_last_webhook": seconds_since_webhook,
+                "queue_size": self.queue.qsize(),
+            }
+
         seconds_since_poll = round(time.monotonic() - self.last_poll_heartbeat, 1)
         poller_alive = bool(self._poller_thread and self._poller_thread.is_alive())
-        worker_alive = bool(self._worker_thread and self._worker_thread.is_alive())
         healthy = (
             self.running
             and poller_alive
@@ -112,6 +188,7 @@ class ALPRAgent:
         return {
             "status": "ok" if healthy else "degraded",
             "agent_attached": True,
+            "mode": "polling",
             "poller_alive": poller_alive,
             "worker_alive": worker_alive,
             "seconds_since_last_poll": seconds_since_poll,
@@ -119,20 +196,27 @@ class ALPRAgent:
         }
 
     def check_watchdog(self, allow_exit: bool = True) -> dict:
-        """Monitors poller/worker threads, restarts dead threads, and exits if poller hard-stalls."""
+        """Monitors worker (and poller or webhook registration), restarting dead threads."""
         restarted = []
+        if self._worker_thread is not None and not self._worker_thread.is_alive():
+            print("--- [WATCHDOG] Worker thread stopped unexpectedly; restarting... ---", flush=True)
+            self._worker_thread = threading.Thread(target=self.worker, daemon=True)
+            self._worker_thread.start()
+            restarted.append("worker")
+
+        if self.use_webhook:
+            if not self.webhook_registered and hasattr(self, "bot") and self.bot is not None:
+                print("--- [WATCHDOG] Telegram webhook not yet registered; retrying setWebhook... ---", flush=True)
+                if self.register_webhook():
+                    restarted.append("webhook")
+            return {"restarted": restarted, "stalled": False, "mode": "webhook"}
+
         if self._poller_thread is not None and not self._poller_thread.is_alive():
             print("--- [WATCHDOG] Poller thread stopped unexpectedly; restarting... ---", flush=True)
             self.last_poll_heartbeat = time.monotonic()
             self._poller_thread = threading.Thread(target=self.poller, daemon=True)
             self._poller_thread.start()
             restarted.append("poller")
-
-        if self._worker_thread is not None and not self._worker_thread.is_alive():
-            print("--- [WATCHDOG] Worker thread stopped unexpectedly; restarting... ---", flush=True)
-            self._worker_thread = threading.Thread(target=self.worker, daemon=True)
-            self._worker_thread.start()
-            restarted.append("worker")
 
         elapsed = time.monotonic() - self.last_poll_heartbeat
         stalled = False
@@ -152,7 +236,7 @@ class ALPRAgent:
                 flush=True,
             )
 
-        return {"restarted": restarted, "stalled": stalled, "elapsed_seconds": round(elapsed, 1)}
+        return {"restarted": restarted, "stalled": stalled, "elapsed_seconds": round(elapsed, 1), "mode": "polling"}
 
     def run(self):
         print("--- [STARTUP] ALPR Agent initiating... ---", flush=True)
@@ -160,27 +244,41 @@ class ALPRAgent:
             # Test initialization to catch config errors early
             self.bot = TelegramBot()
             self.perception = get_alpr_provider()
+            if self.use_webhook and not self.webhook_secret:
+                self.webhook_secret = derive_webhook_secret(self.bot.token)
             print("--- [STARTUP] Bot and Perception Engine ready. ---", flush=True)
         except Exception as e:
             print(f"--- [FATAL] Agent configuration error: {e} ---", flush=True)
             self.running = False
             return
 
-        # Start Web Dashboard Server (which handles Railway health checks on / and /health)
+        # Start Web Dashboard Server (which handles Railway health checks on /health and Telegram webhook)
         port = int(os.getenv("PORT", 8080))
         threading.Thread(
             target=run_web_server,
-            args=(port, self.get_health_status),
+            args=(
+                port,
+                self.get_health_status,
+                self.enqueue_webhook_update if self.use_webhook else None,
+                self.webhook_secret if self.use_webhook else None,
+            ),
             daemon=True,
         ).start()
 
         print("--- [STARTUP] Spinning up background threads... ---", flush=True)
-        self.last_poll_heartbeat = time.monotonic()
-        self._poller_thread = threading.Thread(target=self.poller, daemon=True)
         self._worker_thread = threading.Thread(target=self.worker, daemon=True)
-        self._poller_thread.start()
         self._worker_thread.start()
         threading.Thread(target=self.backup_scheduler, daemon=True).start()
+
+        if self.use_webhook:
+            print(f"--- [STARTUP] Running in event-driven Telegram WEBHOOK mode ({self.webhook_url}). ---", flush=True)
+            time.sleep(1)
+            self.register_webhook()
+        else:
+            print("--- [STARTUP] Running in Telegram long-POLLING mode (PUBLIC_WEBHOOK_BASE_URL unset). ---", flush=True)
+            self.last_poll_heartbeat = time.monotonic()
+            self._poller_thread = threading.Thread(target=self.poller, daemon=True)
+            self._poller_thread.start()
 
         print("--- [STARTUP] Agent is now fully operational and monitoring. ---", flush=True)
         last_watchdog_check = time.monotonic()

@@ -145,6 +145,33 @@ def health_check():
     return jsonify({"status": "ok", "agent_attached": False}), 200
 
 
+@app.route('/api/telegram/webhook', methods=['POST'])
+def telegram_webhook():
+    """
+    Fail-closed Telegram Bot webhook receiver.
+    Verifies X-Telegram-Bot-Api-Secret-Token in constant time and hands the update
+    off asynchronously to ALPRAgent's deduplicated worker queue.
+    """
+    expected_secret = (app.config.get('TELEGRAM_WEBHOOK_SECRET') or '').strip()
+    if not expected_secret:
+        return jsonify({"error": "Telegram webhook is not configured on this server."}), 503
+
+    provided_secret = (request.headers.get('X-Telegram-Bot-Api-Secret-Token') or '').strip()
+    if not provided_secret or not hmac.compare_digest(provided_secret, expected_secret):
+        return jsonify({"error": "Unauthorized webhook secret token."}), 401
+
+    handler = app.config.get('TELEGRAM_WEBHOOK_HANDLER')
+    if not callable(handler):
+        return jsonify({"error": "ALPR agent webhook handler is not attached."}), 503
+
+    update = request.get_json(silent=True)
+    if not isinstance(update, dict):
+        return jsonify({"error": "Invalid JSON update payload."}), 400
+
+    result = handler(update)
+    return jsonify({"ok": True, **(result if isinstance(result, dict) else {})}), 200
+
+
 @app.route('/manifest.json')
 def serve_manifest():
     return send_file(

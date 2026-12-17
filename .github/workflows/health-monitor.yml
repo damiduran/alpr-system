@@ -1,0 +1,55 @@
+name: ALPR Health Monitor
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+jobs:
+  health-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Probe https://alpr.evergrand.info/health
+        id: probe
+        shell: bash
+        run: |
+          set -u
+          URL="https://alpr.evergrand.info/health"
+          OK=0
+          BODY=""
+          CODE="000"
+
+          for attempt in 1 2; do
+            RESP=$(curl -sS --max-time 15 -w "\n%{http_code}" "$URL" 2>&1 || true)
+            CODE=$(echo "$RESP" | tail -n 1)
+            BODY=$(echo "$RESP" | sed '$d')
+            echo "Attempt $attempt: HTTP $CODE — $BODY"
+            if [[ "$CODE" == "200" ]] && echo "$BODY" | grep -q '"status"[[:space:]]*:[[:space:]]*"ok"'; then
+              OK=1
+              break
+            fi
+            if [[ "$attempt" -eq 1 ]]; then
+              echo "Transient check failure; retrying in 15s..."
+              sleep 15
+            fi
+          done
+
+          if [[ "$OK" -ne 1 ]]; then
+            echo "ALERT_MSG=ALPR health check FAILED (HTTP $CODE): $BODY" >> "$GITHUB_ENV"
+            exit 1
+          fi
+
+      - name: Notify Admin on Telegram (if configured)
+        if: failure()
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          ADMIN_TELEGRAM_CHAT_ID: ${{ secrets.ADMIN_TELEGRAM_CHAT_ID }}
+        shell: bash
+        run: |
+          if [[ -n "${TELEGRAM_TOKEN:-}" && -n "${ADMIN_TELEGRAM_CHAT_ID:-}" ]]; then
+            curl -sS --max-time 10 -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" \
+              -H "Content-Type: application/json" \
+              -d "$(python3 -c 'import json, os; print(json.dumps({"chat_id": os.environ["ADMIN_TELEGRAM_CHAT_ID"], "text": "🚨 " + os.environ.get("ALERT_MSG", "ALPR health check failed")[:3500]}))')" >/dev/null || true
+          else
+            echo "Telegram alert secrets not set; relying on GitHub Actions failure notification."
+          fi

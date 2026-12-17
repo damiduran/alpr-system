@@ -111,3 +111,47 @@ class TelegramBot:
         except Exception as e:
             print(f"download_file exception for {file_id}: {self._sanitize_error(e)}", flush=True)
             return None
+
+    def set_webhook(self, webhook_url: str, secret_token: str = "", drop_pending_updates: bool = False) -> bool:
+        """Registers an HTTPS webhook endpoint with Telegram Bot API (timeout-enforced & token-redacted)."""
+        url = f"{self.base_url}/setWebhook"
+        payload = {
+            "url": webhook_url,
+            "allowed_updates": ["message"],
+            "drop_pending_updates": bool(drop_pending_updates),
+        }
+        if secret_token:
+            payload["secret_token"] = secret_token
+        try:
+            res = requests.post(
+                url,
+                json=payload,
+                timeout=(self.CONNECT_TIMEOUT, self.API_READ_TIMEOUT),
+            )
+            res.raise_for_status()
+            data = res.json()
+            if data.get("ok"):
+                print(f"--- [TELEGRAM] Webhook registered successfully: {webhook_url} ---", flush=True)
+                return True
+            print(f"--- [TELEGRAM-ERROR] setWebhook rejected: {data.get('description', 'unknown error')} ---", flush=True)
+            return False
+        except Exception as e:
+            print(f"--- [TELEGRAM-ERROR] setWebhook failed: {self._sanitize_error(e)} ---", flush=True)
+            return False
+
+    def get_webhook_info(self):
+        """Fetches current Telegram webhook registration metadata."""
+        url = f"{self.base_url}/getWebhookInfo"
+        try:
+            res = requests.get(
+                url,
+                timeout=(self.CONNECT_TIMEOUT, self.API_READ_TIMEOUT),
+            )
+            res.raise_for_status()
+            data = res.json()
+            if data.get("ok"):
+                return data.get("result", {})
+            return None
+        except Exception as e:
+            print(f"--- [TELEGRAM-ERROR] getWebhookInfo failed: {self._sanitize_error(e)} ---", flush=True)
+            return None

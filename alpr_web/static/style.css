@@ -1150,22 +1150,22 @@ header .brand h2 span {
 }
 
 .vehicle-tag-pill.tag-visitor_warning {
-    background: hsla(35, 80%, 43%, 0.14);
-    border-color: hsla(35, 80%, 43%, 0.3);
-    color: hsl(35, 80%, 32%);
+    background: hsla(38, 85%, 44%, 0.14);
+    border-color: hsla(38, 85%, 44%, 0.32);
+    color: hsl(38, 85%, 30%);
 }
 
 .vehicle-tag-pill.tag-resident {
-    background: hsla(145, 75%, 33%, 0.12);
-    border-color: hsla(145, 75%, 33%, 0.26);
-    color: var(--color-success);
+    background: hsla(18, 82%, 46%, 0.13);
+    border-color: hsla(18, 82%, 46%, 0.32);
+    color: hsl(18, 82%, 38%);
 }
 
 .vehicle-tag-pill.tag-authorised,
 .vehicle-tag-pill.tag-contractor {
-    background: hsla(217, 75%, 45%, 0.12);
-    border-color: hsla(217, 75%, 45%, 0.25);
-    color: hsl(217, 75%, 40%);
+    background: hsla(145, 75%, 33%, 0.12);
+    border-color: hsla(145, 75%, 33%, 0.28);
+    color: var(--color-success);
 }
 
 .top-vehicle-specs {
@@ -1776,19 +1776,19 @@ tbody tr:hover td {
     color: var(--color-text-main);
 }
 
-.tag-option-card.tag-resident .tag-option-icon {
+.tag-option-card.tag-authorised .tag-option-icon {
     background: hsla(145, 75%, 33%, 0.12);
     color: var(--color-success);
 }
 
-.tag-option-card.tag-authorised .tag-option-icon {
-    background: hsla(217, 75%, 45%, 0.12);
-    color: hsl(217, 75%, 40%);
+.tag-option-card.tag-resident .tag-option-icon {
+    background: hsla(18, 82%, 46%, 0.13);
+    color: hsl(18, 82%, 38%);
 }
 
 .tag-option-card.tag-visitor_warning .tag-option-icon {
-    background: hsla(35, 80%, 43%, 0.14);
-    color: hsl(35, 80%, 32%);
+    background: hsla(38, 85%, 44%, 0.14);
+    color: hsl(38, 85%, 30%);
 }
 
 .tag-option-card.tag-watchlist .tag-option-icon,

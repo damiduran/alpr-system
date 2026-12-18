@@ -35,17 +35,17 @@ const state = {
 
 const VEHICLE_TAG_OPTIONS = [
     {
-        category: 'RESIDENT',
-        label: 'Resident',
-        icon: 'fa-house-user',
-        description: 'Registered Evergrand resident vehicle',
-        autoAlert: false
-    },
-    {
         category: 'AUTHORISED',
         label: 'Authorised',
         icon: 'fa-circle-check',
-        description: 'Approved contractor, tradesperson, or authorised visitor',
+        description: 'Approved to use visitor parking (contractor, exception, or authorised visitor)',
+        autoAlert: false
+    },
+    {
+        category: 'RESIDENT',
+        label: 'Resident',
+        icon: 'fa-house-user',
+        description: 'Building resident — not permitted in visitor parking unless Authorised',
         autoAlert: false
     },
     {

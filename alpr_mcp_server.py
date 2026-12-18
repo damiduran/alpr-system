@@ -318,6 +318,26 @@ def tag_vehicle(
         return f"Error tagging vehicle: {str(e)}"
 
 
+@server.tool(
+    name="remove_vehicle_tag",
+    description=(
+        "Remove an existing vehicle tag or watchlist entry from a license plate in ALPR."
+    ),
+)
+def remove_vehicle_tag(plate_number: str) -> str:
+    """Delete a vehicle tag/watchlist entry from ALPR's SQLite ledger."""
+    try:
+        clean_plate = (plate_number or "").strip().upper()
+        if not clean_plate:
+            return "A license plate number is required to remove a tag."
+        mgr = _get_db_manager()
+        if mgr.delete_vehicle_tag(clean_plate):
+            return f"Removed tag and any watchlist alert for plate {clean_plate}."
+        return f"No active tag or watchlist entry was found for plate '{clean_plate}'."
+    except Exception as e:
+        return f"Error removing vehicle tag: {str(e)}"
+
+
 if __name__ == "__main__":
     print("[ALPR-MCP] Starting ALPR Model Context Protocol Server v2 over SSE transport...")
     print(f"[ALPR-MCP] Targeting SQLite database at: {DB_PATH}")

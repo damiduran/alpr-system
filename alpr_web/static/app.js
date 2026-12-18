@@ -21,8 +21,55 @@ const state = {
     sortOrder: 'none', // 'asc', 'desc', 'none'
     topVehiclesWindow: '30d',
     topVehiclesData: null,
-    topVehiclesCollapsed: false
+    topVehiclesCollapsed: false,
+    tagsByPlate: {},
+    activeTagModal: {
+        plate: '',
+        specs: '',
+        selectedCategory: '',
+        existingCategory: '',
+        existingNotes: ''
+    },
+    activeImageModalPlate: ''
 };
+
+const VEHICLE_TAG_OPTIONS = [
+    {
+        category: 'RESIDENT',
+        label: 'Resident',
+        icon: 'fa-house-user',
+        description: 'Registered Evergrand resident vehicle',
+        autoAlert: false
+    },
+    {
+        category: 'AUTHORISED',
+        label: 'Authorised',
+        icon: 'fa-circle-check',
+        description: 'Approved contractor, tradesperson, or authorised visitor',
+        autoAlert: false
+    },
+    {
+        category: 'VISITOR_WARNING',
+        label: 'Visitor Warning',
+        icon: 'fa-triangle-exclamation',
+        description: 'Visitor cautioned for parking or By-Law 50 compliance',
+        autoAlert: false
+    },
+    {
+        category: 'WATCHLIST',
+        label: 'Watchlist',
+        icon: 'fa-eye',
+        description: 'Monitor closely on entry',
+        autoAlert: true
+    },
+    {
+        category: 'BANNED',
+        label: 'Banned',
+        icon: 'fa-ban',
+        description: 'Prohibited vehicle on property',
+        autoAlert: true
+    }
+];
 
 const TOP_WINDOW_LABELS = {
     '7d': 'Last 7 days',
@@ -104,7 +151,21 @@ const dom = {
     modalConfidence: document.getElementById('modal-confidence'),
     modalVehicle: document.getElementById('modal-vehicle'),
     modalTimestamp: document.getElementById('modal-timestamp'),
-    modalClose: document.querySelector('.modal-close')
+    modalTagDisplay: document.getElementById('modal-tag-display'),
+    modalTagBtn: document.getElementById('modal-tag-btn'),
+    modalClose: document.querySelector('.modal-close'),
+
+    tagModal: document.getElementById('tag-modal'),
+    tagModalClose: document.getElementById('tag-modal-close'),
+    tagModalPlate: document.getElementById('tag-modal-plate'),
+    tagModalSpecs: document.getElementById('tag-modal-specs'),
+    tagOptionsList: document.getElementById('tag-options-list'),
+    tagNotesInput: document.getElementById('tag-notes-input'),
+    tagModalFeedback: document.getElementById('tag-modal-feedback'),
+    tagRemoveBtn: document.getElementById('tag-remove-btn'),
+    tagCancelBtn: document.getElementById('tag-cancel-btn'),
+    tagSaveBtn: document.getElementById('tag-save-btn'),
+    alprToast: document.getElementById('alpr-toast')
 };
 
 let gsiInitialized = false;
@@ -358,9 +419,40 @@ function registerEventListeners() {
 
     // Refresh Button Click
     dom.refreshBtn.addEventListener('click', () => {
+        fetchVehicleTags();
         fetchDetections();
         fetchTopVehicles();
     });
+
+    // Vehicle Tag Picker Modal Listeners
+    if (dom.tagModalClose) dom.tagModalClose.addEventListener('click', () => closeTagModal());
+    if (dom.tagCancelBtn) dom.tagCancelBtn.addEventListener('click', () => closeTagModal());
+    if (dom.tagModal) {
+        dom.tagModal.addEventListener('click', (e) => {
+            if (e.target === dom.tagModal) closeTagModal();
+        });
+    }
+    if (dom.tagSaveBtn) {
+        dom.tagSaveBtn.addEventListener('click', () => saveVehicleTagFromModal());
+    }
+    if (dom.tagRemoveBtn) {
+        dom.tagRemoveBtn.addEventListener('click', () => removeVehicleTagFromModal());
+    }
+    if (dom.tagNotesInput) {
+        dom.tagNotesInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && state.activeTagModal.selectedCategory) {
+                e.preventDefault();
+                saveVehicleTagFromModal();
+            }
+        });
+    }
+    if (dom.modalTagBtn) {
+        dom.modalTagBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (!state.activeImageModalPlate) return;
+            openTagModal(state.activeImageModalPlate, dom.modalVehicle ? dom.modalVehicle.innerText : '');
+        });
+    }
 
     // Admin Users & Permissions Toggle (Admin only - Tier 3)
     if (dom.usersBtn) {
@@ -444,9 +536,15 @@ function registerEventListeners() {
         if (e.target === dom.imageModal) closeModal();
     });
     
-    // Close Modal on Escape
+    // Close Modal on Escape (prioritize Tag Modal if open above Image Modal)
     document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape') closeModal();
+        if (e.key === 'Escape') {
+            if (dom.tagModal && dom.tagModal.classList.contains('active')) {
+                closeTagModal();
+            } else {
+                closeModal();
+            }
+        }
     });
 
     // Image Zoom Click Toggle
@@ -512,7 +610,8 @@ function transitionToDashboard(user) {
     
     dom.loginView.classList.remove('active');
     dom.dashboardView.classList.add('active');
-    
+
+    fetchVehicleTags();
     fetchDetections();
     fetchTopVehicles();
 }
@@ -522,8 +621,10 @@ function transitionToLogin() {
     state.detections = [];
     state.originalDetections = [];
     state.topVehiclesData = null;
+    state.tagsByPlate = {};
     state.sortBy = null;
     state.sortOrder = 'none';
+    closeTagModal();
     dom.deleteBtn.classList.add('hidden');
     if (dom.usersBtn) dom.usersBtn.classList.add('hidden');
     if (dom.usersPanel) dom.usersPanel.classList.add('hidden');
@@ -824,6 +925,299 @@ function capitalizeWord(value) {
     return str.charAt(0).toUpperCase() + str.slice(1);
 }
 
+// --- VEHICLE TAGGING & WATCHLIST PICKER (MANAGER & ADMIN) ---
+
+function normalizePlateKey(plate) {
+    return String(plate || '').replace(/\s+/g, '').toUpperCase();
+}
+
+function canManageTags() {
+    if (!state.user) return false;
+    const role = (state.user.role || '').toUpperCase();
+    return role === 'ADMIN' || role === 'MANAGER';
+}
+
+function getVehicleTagForPlate(plate) {
+    const key = normalizePlateKey(plate);
+    return key ? (state.tagsByPlate[key] || null) : null;
+}
+
+function renderTagPillHtml(category, notes = '', alertOnSighting = 0) {
+    if (!category) return '';
+    const cat = String(category).toUpperCase();
+    const catClass = `tag-${cat.toLowerCase().replace(/[^a-z0-9_]/g, '')}`;
+    const catLabel = cat.replace(/_/g, ' ');
+    const alertIcon = alertOnSighting ? '<i class="fa-solid fa-bell" aria-hidden="true"></i> ' : '';
+    const titleText = notes ? `${catLabel}: ${notes}` : catLabel;
+    return `<span class="vehicle-tag-pill ${catClass}" title="${escapeHtml(titleText)}">${alertIcon}${escapeHtml(catLabel)}</span>`;
+}
+
+let toastDismissTimer = null;
+function showAlprToast(message, isError = false) {
+    if (!dom.alprToast) return;
+    dom.alprToast.textContent = message;
+    dom.alprToast.className = `alpr-toast ${isError ? 'toast-error' : 'toast-success'}`;
+    dom.alprToast.classList.remove('hidden');
+    clearTimeout(toastDismissTimer);
+    toastDismissTimer = setTimeout(() => {
+        dom.alprToast.classList.add('hidden');
+    }, 3600);
+}
+
+async function fetchVehicleTags() {
+    if (!state.user) return;
+    try {
+        const res = await fetch('/api/tags');
+        if (!res.ok) return;
+        const tags = await res.json();
+        const map = {};
+        if (Array.isArray(tags)) {
+            tags.forEach(t => {
+                const key = normalizePlateKey(t.plate_number);
+                if (key) map[key] = t;
+            });
+        }
+        state.tagsByPlate = map;
+        if (state.detections.length > 0) {
+            renderTableBody();
+        }
+        if (state.activeImageModalPlate) {
+            updateImageModalTagUI(state.activeImageModalPlate);
+        }
+    } catch (e) {
+        console.error('Failed to load vehicle tags:', e);
+    }
+}
+
+function showTagModalFeedback(text, isError = false) {
+    if (!dom.tagModalFeedback) return;
+    if (!text) {
+        dom.tagModalFeedback.textContent = '';
+        dom.tagModalFeedback.classList.add('hidden');
+        return;
+    }
+    dom.tagModalFeedback.textContent = text;
+    dom.tagModalFeedback.className = `tag-modal-feedback ${isError ? 'error' : 'success'}`;
+    dom.tagModalFeedback.classList.remove('hidden');
+}
+
+function renderTagPickerOptions(selectedCategory) {
+    if (!dom.tagOptionsList) return;
+    const html = VEHICLE_TAG_OPTIONS.map(opt => {
+        const isSelected = selectedCategory === opt.category;
+        const catClass = `tag-${opt.category.toLowerCase()}`;
+        const alertBadge = opt.autoAlert
+            ? `<span class="tag-alert-chip"><i class="fa-solid fa-bell"></i> Telegram Alert</span>`
+            : '';
+        return `
+            <button type="button"
+                class="tag-option-card ${catClass} ${isSelected ? 'selected' : ''}"
+                data-category="${opt.category}"
+                role="radio"
+                aria-checked="${isSelected ? 'true' : 'false'}">
+                <span class="tag-option-icon"><i class="fa-solid ${opt.icon}"></i></span>
+                <span class="tag-option-content">
+                    <span class="tag-option-header">
+                        <span class="tag-option-label">${escapeHtml(opt.label)}</span>
+                        ${alertBadge}
+                    </span>
+                    <span class="tag-option-desc">${escapeHtml(opt.description)}</span>
+                </span>
+                <span class="tag-option-check" aria-hidden="true">
+                    <i class="fa-solid ${isSelected ? 'fa-circle-check' : 'fa-regular fa-circle'}"></i>
+                </span>
+            </button>
+        `;
+    }).join('');
+
+    dom.tagOptionsList.innerHTML = html;
+    dom.tagOptionsList.querySelectorAll('.tag-option-card').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const cat = btn.dataset.category || '';
+            state.activeTagModal.selectedCategory = cat;
+            renderTagPickerOptions(cat);
+            updateTagSaveButtonState();
+            showTagModalFeedback('');
+        });
+    });
+}
+
+function updateTagSaveButtonState() {
+    if (!dom.tagSaveBtn) return;
+    const selected = state.activeTagModal.selectedCategory;
+    if (!selected) {
+        dom.tagSaveBtn.disabled = true;
+        dom.tagSaveBtn.innerHTML = '<i class="fa-solid fa-check"></i> <span>Select a Tag</span>';
+        return;
+    }
+    const opt = VEHICLE_TAG_OPTIONS.find(o => o.category === selected);
+    const label = opt ? opt.label : selected;
+    dom.tagSaveBtn.disabled = false;
+    dom.tagSaveBtn.innerHTML = `<i class="fa-solid fa-check"></i> <span>Save as ${escapeHtml(label)}</span>`;
+}
+
+function openTagModal(plate, specsText = '') {
+    if (!canManageTags() || !dom.tagModal) return;
+    const cleanPlate = String(plate || '').trim().toUpperCase();
+    if (!cleanPlate) return;
+
+    const existing = getVehicleTagForPlate(cleanPlate);
+    const existingCat = existing && existing.category ? String(existing.category).toUpperCase() : '';
+    const existingNotes = existing && existing.notes ? String(existing.notes) : '';
+
+    state.activeTagModal = {
+        plate: cleanPlate,
+        specs: specsText && specsText !== '---' ? specsText : '',
+        selectedCategory: existingCat,
+        existingCategory: existingCat,
+        existingNotes: existingNotes
+    };
+
+    if (dom.tagModalPlate) dom.tagModalPlate.textContent = cleanPlate;
+    if (dom.tagModalSpecs) {
+        dom.tagModalSpecs.textContent = state.activeTagModal.specs;
+        dom.tagModalSpecs.classList.toggle('hidden', !state.activeTagModal.specs);
+    }
+    if (dom.tagNotesInput) dom.tagNotesInput.value = existingNotes;
+    if (dom.tagRemoveBtn) dom.tagRemoveBtn.classList.toggle('hidden', !existingCat);
+
+    showTagModalFeedback('');
+    renderTagPickerOptions(existingCat);
+    updateTagSaveButtonState();
+    dom.tagModal.classList.add('active');
+}
+
+function closeTagModal() {
+    if (!dom.tagModal) return;
+    dom.tagModal.classList.remove('active');
+    showTagModalFeedback('');
+}
+
+async function saveVehicleTagFromModal() {
+    const { plate, selectedCategory } = state.activeTagModal;
+    if (!plate || !selectedCategory) {
+        showTagModalFeedback('Please choose a tag category first.', true);
+        return;
+    }
+    const notes = dom.tagNotesInput ? dom.tagNotesInput.value.trim() : '';
+    const opt = VEHICLE_TAG_OPTIONS.find(o => o.category === selectedCategory);
+    const alertOnSighting = Boolean(opt && opt.autoAlert);
+
+    if (dom.tagSaveBtn) dom.tagSaveBtn.disabled = true;
+    try {
+        const res = await fetch('/api/tags', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                plate_number: plate,
+                category: selectedCategory,
+                notes: notes,
+                alert_on_sighting: alertOnSighting
+            })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+            showTagModalFeedback(data.error || 'Failed to save vehicle tag.', true);
+            updateTagSaveButtonState();
+            return;
+        }
+        const saved = data.tag || {
+            plate_number: plate,
+            category: selectedCategory,
+            notes: notes,
+            alert_on_sighting: alertOnSighting ? 1 : 0
+        };
+        const key = normalizePlateKey(plate);
+        state.tagsByPlate[key] = saved;
+        // Sync local detections cache immediately
+        [state.originalDetections, state.detections].forEach(list => {
+            list.forEach(d => {
+                if (normalizePlateKey(d.plate_number) === key) {
+                    d.tag_category = saved.category;
+                    d.tag_notes = saved.notes || '';
+                    d.alert_on_sighting = saved.alert_on_sighting || 0;
+                }
+            });
+        });
+
+        closeTagModal();
+        renderTableBody();
+        if (state.activeImageModalPlate && normalizePlateKey(state.activeImageModalPlate) === key) {
+            updateImageModalTagUI(state.activeImageModalPlate);
+        }
+        fetchTopVehicles();
+
+        const alertSuffix = saved.alert_on_sighting ? ' · Telegram alerts active' : '';
+        showAlprToast(`Tagged ${plate} as ${saved.category.replace(/_/g, ' ')}${alertSuffix}`);
+    } catch (e) {
+        console.error('Error saving vehicle tag:', e);
+        showTagModalFeedback('Network error saving tag. Please try again.', true);
+        updateTagSaveButtonState();
+    }
+}
+
+async function removeVehicleTagFromModal() {
+    const { plate } = state.activeTagModal;
+    if (!plate) return;
+    if (dom.tagRemoveBtn) dom.tagRemoveBtn.disabled = true;
+    try {
+        const res = await fetch(`/api/tags?plate_number=${encodeURIComponent(plate)}`, {
+            method: 'DELETE'
+        });
+        const data = await res.json();
+        if (!res.ok) {
+            showTagModalFeedback(data.error || 'Failed to remove vehicle tag.', true);
+            return;
+        }
+        const key = normalizePlateKey(plate);
+        delete state.tagsByPlate[key];
+        [state.originalDetections, state.detections].forEach(list => {
+            list.forEach(d => {
+                if (normalizePlateKey(d.plate_number) === key) {
+                    d.tag_category = null;
+                    d.tag_notes = '';
+                    d.alert_on_sighting = 0;
+                }
+            });
+        });
+
+        closeTagModal();
+        renderTableBody();
+        if (state.activeImageModalPlate && normalizePlateKey(state.activeImageModalPlate) === key) {
+            updateImageModalTagUI(state.activeImageModalPlate);
+        }
+        fetchTopVehicles();
+        showAlprToast(`Removed tag from ${plate}`);
+    } catch (e) {
+        console.error('Error removing vehicle tag:', e);
+        showTagModalFeedback('Network error removing tag. Please try again.', true);
+    } finally {
+        if (dom.tagRemoveBtn) dom.tagRemoveBtn.disabled = false;
+    }
+}
+
+function updateImageModalTagUI(plate) {
+    if (!dom.modalTagDisplay) return;
+    const tag = getVehicleTagForPlate(plate);
+    if (tag && tag.category) {
+        const pill = renderTagPillHtml(tag.category, tag.notes || '', tag.alert_on_sighting || 0);
+        const notesHtml = tag.notes ? `<span class="modal-tag-notes">${escapeHtml(tag.notes)}</span>` : '';
+        dom.modalTagDisplay.innerHTML = `${pill}${notesHtml}`;
+    } else {
+        dom.modalTagDisplay.innerHTML = `<span class="tag-untagged-label">Untagged</span>`;
+    }
+    if (dom.modalTagBtn) {
+        if (canManageTags()) {
+            dom.modalTagBtn.classList.remove('hidden');
+            dom.modalTagBtn.innerHTML = tag && tag.category
+                ? '<i class="fa-solid fa-tag"></i> <span>Edit Tag</span>'
+                : '<i class="fa-solid fa-tag"></i> <span>Tag Vehicle</span>';
+        } else {
+            dom.modalTagBtn.classList.add('hidden');
+        }
+    }
+}
+
 async function fetchTopVehicles(windowKey = state.topVehiclesWindow) {
     if (!state.user || !dom.topVehiclesList) return;
     const targetWindow = windowKey || '30d';
@@ -908,16 +1302,23 @@ function renderTopVehicles() {
         const lastSeenEsc = escapeHtml(v.last_seen || '---');
 
         // At most ONE status pill per card: manual tag takes precedence, else By-Law 50 Review
+        const cachedTag = getVehicleTagForPlate(plateRaw);
+        const effCategory = v.tag_category || (cachedTag ? cachedTag.category : null);
+        const effNotes = v.tag_notes || (cachedTag ? cachedTag.notes : '') || '';
+        const effAlert = v.alert_on_sighting ?? (cachedTag ? cachedTag.alert_on_sighting : 0);
+
         let statusPillHtml = '';
-        if (v.tag_category) {
-            const cat = String(v.tag_category).toUpperCase();
-            const catClass = `tag-${cat.toLowerCase().replace(/[^a-z0-9_]/g, '')}`;
-            const catLabel = cat.replace(/_/g, ' ');
-            const notesTitle = v.tag_notes ? ` title="${escapeHtml(v.tag_notes)}"` : '';
-            statusPillHtml = `<span class="vehicle-tag-pill ${catClass}"${notesTitle}>${escapeHtml(catLabel)}</span>`;
+        if (effCategory) {
+            statusPillHtml = renderTagPillHtml(effCategory, effNotes, effAlert);
         } else if (isBylawReview) {
             statusPillHtml = `<span class="bylaw-review-pill" title="${bylawReasonEsc}"><i class="fa-solid fa-scale-balanced"></i> By-Law 50 Review</span>`;
         }
+
+        const tagBtnHtml = canManageTags()
+            ? `<button type="button" class="card-tag-btn ${effCategory ? 'has-tag' : ''}" data-plate="${plateEsc}" data-specs="${specsEsc}" aria-label="${effCategory ? 'Edit tag' : 'Tag vehicle'} ${plateEsc}" title="${effCategory ? 'Change or remove vehicle tag' : 'Tag or watchlist this vehicle'}">
+                    <i class="fa-solid fa-tag"></i> <span>${effCategory ? 'Edit Tag' : 'Tag'}</span>
+               </button>`
+            : '';
 
         const safeFileId = v.latest_file_id ? encodeURIComponent(v.latest_file_id) : '';
         const thumbHtml = v.latest_file_id
@@ -945,9 +1346,12 @@ function renderTopVehicles() {
                             <span><i class="fa-regular fa-calendar-days"></i> ${daysLabel}</span>
                         </div>
                     </div>
-                    <div class="top-vehicle-count">
-                        <span class="occurrence-number">${visits}</span>
-                        <span class="occurrence-label">${visitLabel}</span>
+                    <div class="top-vehicle-side">
+                        <div class="top-vehicle-count">
+                            <span class="occurrence-number">${visits}</span>
+                            <span class="occurrence-label">${visitLabel}</span>
+                        </div>
+                        ${tagBtnHtml}
                     </div>
                 </div>
                 <div class="occurrence-bar-track" aria-hidden="true">
@@ -959,16 +1363,31 @@ function renderTopVehicles() {
 
     dom.topVehiclesList.innerHTML = html;
 
-    // Clicking or tapping anywhere on a vehicle card filters the full sightings list to that car
+    // Bind dedicated Tag button clicks (stop propagation so card filter isn't toggled)
+    dom.topVehiclesList.querySelectorAll('.card-tag-btn').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            openTagModal(btn.dataset.plate || '', btn.dataset.specs || '');
+        });
+        btn.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+                e.stopPropagation();
+            }
+        });
+    });
+
+    // Clicking or tapping anywhere else on a vehicle card filters the full sightings list to that car
     dom.topVehiclesList.querySelectorAll('.top-vehicle-card').forEach(card => {
         const triggerFilter = () => {
             const plate = card.dataset.plate || '';
             filterByTopVehiclePlate(plate);
         };
-        card.addEventListener('click', () => {
+        card.addEventListener('click', (e) => {
+            if (e.target.closest('.card-tag-btn')) return;
             triggerFilter();
         });
         card.addEventListener('keydown', (e) => {
+            if (e.target.closest('.card-tag-btn')) return;
             if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
                 triggerFilter();
@@ -1092,6 +1511,20 @@ async function fetchDetections() {
         }
         
         const data = await response.json();
+        // Hydrate tagsByPlate from enriched detections if present
+        data.forEach(item => {
+            if (item.plate_number && item.tag_category) {
+                const key = normalizePlateKey(item.plate_number);
+                if (key && !state.tagsByPlate[key]) {
+                    state.tagsByPlate[key] = {
+                        plate_number: item.plate_number,
+                        category: item.tag_category,
+                        notes: item.tag_notes || '',
+                        alert_on_sighting: item.alert_on_sighting || 0
+                    };
+                }
+            }
+        });
         state.originalDetections = data;
         sortDetections();
         renderTableBody();
@@ -1158,7 +1591,22 @@ function renderTableBody() {
             
             // Format column values for aesthetics
             if (col === 'plate_number' && item[col]) {
-                html += `<td><span class="plate-badge">${item[col]}</span></td>`;
+                const plateRaw = item[col];
+                const plateEsc = escapeHtml(plateRaw);
+                const cachedTag = getVehicleTagForPlate(plateRaw);
+                const effCat = item.tag_category || (cachedTag ? cachedTag.category : null);
+                const effNotes = item.tag_notes || (cachedTag ? cachedTag.notes : '') || '';
+                const effAlert = item.alert_on_sighting ?? (cachedTag ? cachedTag.alert_on_sighting : 0);
+                const tagPill = effCat ? renderTagPillHtml(effCat, effNotes, effAlert) : '';
+                const rowSpecs = [
+                    capitalizeWord(item.vehicle_color),
+                    capitalizeWord(item.vehicle_make),
+                    capitalizeWord(item.vehicle_model)
+                ].filter(Boolean).join(' ');
+                const tagActionBtn = canManageTags()
+                    ? `<button type="button" class="table-tag-btn ${effCat ? 'has-tag' : ''}" data-plate="${plateEsc}" data-specs="${escapeHtml(rowSpecs)}" title="${effCat ? 'Edit or remove tag' : 'Tag or watchlist vehicle'}" aria-label="${effCat ? 'Edit tag' : 'Tag'} ${plateEsc}"><i class="fa-solid fa-tag"></i> <span>${effCat ? 'Edit' : 'Tag'}</span></button>`
+                    : '';
+                html += `<td><div class="plate-cell-group"><span class="plate-badge">${plateEsc}</span>${tagPill}${tagActionBtn}</div></td>`;
             } else if (col === 'confidence' && item[col] !== null) {
                 const conf = parseFloat(item[col]);
                 let confClass = 'conf-low';
@@ -1178,6 +1626,12 @@ function renderTableBody() {
 
         // 3. Synchronized Mobile Card rendering (<= 768px)
         const plateText = item.plate_number || 'UNKNOWN';
+        const plateEsc = escapeHtml(plateText);
+        const cachedTag = getVehicleTagForPlate(plateText);
+        const effCat = item.tag_category || (cachedTag ? cachedTag.category : null);
+        const effNotes = item.tag_notes || (cachedTag ? cachedTag.notes : '') || '';
+        const effAlert = item.alert_on_sighting ?? (cachedTag ? cachedTag.alert_on_sighting : 0);
+        const mobileTagPill = effCat ? renderTagPillHtml(effCat, effNotes, effAlert) : '';
         const confVal = (item.confidence !== null && item.confidence !== undefined) ? parseFloat(item.confidence) : null;
         let confBadgeHtml = '';
         if (confVal !== null && !Number.isNaN(confVal)) {
@@ -1193,28 +1647,38 @@ function renderTableBody() {
             }
         });
         const specsText = specParts.length > 0 ? specParts.join(' · ') : 'Vehicle details unavailable';
+        const specsEsc = escapeHtml(specsText);
 
         const thumbHtml = item.file_id
             ? `<div class="vehicle-thumbnail sighting-card-thumb" onclick="openModal('${item.file_id}', ${item.id})"><img src="/api/media/thumbnail/${item.file_id}" alt="Vehicle" loading="lazy"></div>`
             : `<div class="vehicle-thumbnail sighting-card-thumb no-image"><i class="fa-solid fa-car" style="color: var(--color-text-dim); font-size: 1.35rem; display: flex; align-items: center; justify-content: center; height: 100%;"></i></div>`;
 
         const cardOpenAttr = item.file_id ? `onclick="openModal('${item.file_id}', ${item.id})"` : '';
+        const mobileTagBtnHtml = canManageTags() && item.plate_number
+            ? `<button type="button" class="card-tag-btn sighting-card-tag-btn ${effCat ? 'has-tag' : ''}" data-plate="${plateEsc}" data-specs="${specsEsc}" aria-label="${effCat ? 'Edit tag' : 'Tag vehicle'} ${plateEsc}"><i class="fa-solid fa-tag"></i> <span>${effCat ? 'Edit Tag' : 'Tag'}</span></button>`
+            : '';
 
         cardsHtml += `
             <article class="sighting-card">
                 <div class="sighting-card-check">
-                    <input type="checkbox" class="mobile-row-checkbox" value="${item.id}" aria-label="Select sighting ${plateText}" onchange="syncRowCheckbox(${item.id}, this.checked)" onclick="event.stopPropagation()">
+                    <input type="checkbox" class="mobile-row-checkbox" value="${item.id}" aria-label="Select sighting ${plateEsc}" onchange="syncRowCheckbox(${item.id}, this.checked)" onclick="event.stopPropagation()">
                 </div>
                 ${thumbHtml}
                 <div class="sighting-card-body" ${cardOpenAttr}>
                     <div class="sighting-card-top">
-                        <span class="plate-badge">${plateText}</span>
+                        <div class="sighting-card-plate-wrap">
+                            <span class="plate-badge">${plateEsc}</span>
+                            ${mobileTagPill}
+                        </div>
                         ${confBadgeHtml}
                     </div>
-                    <div class="sighting-card-specs">${specsText}</div>
-                    <div class="sighting-card-meta">
-                        ${item.detection_date ? `<span><i class="fa-regular fa-calendar"></i>${item.detection_date}</span>` : ''}
-                        ${item.detection_time ? `<span><i class="fa-regular fa-clock"></i>${item.detection_time}</span>` : ''}
+                    <div class="sighting-card-specs">${specsEsc}</div>
+                    <div class="sighting-card-footer">
+                        <div class="sighting-card-meta">
+                            ${item.detection_date ? `<span><i class="fa-regular fa-calendar"></i>${item.detection_date}</span>` : ''}
+                            ${item.detection_time ? `<span><i class="fa-regular fa-clock"></i>${item.detection_time}</span>` : ''}
+                        </div>
+                        ${mobileTagBtnHtml}
                     </div>
                 </div>
             </article>
@@ -1222,8 +1686,21 @@ function renderTableBody() {
     });
     
     dom.tableBody.innerHTML = html;
+    dom.tableBody.querySelectorAll('.table-tag-btn').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            openTagModal(btn.dataset.plate || '', btn.dataset.specs || '');
+        });
+    });
+
     if (dom.mobileCardsContainer) {
         dom.mobileCardsContainer.innerHTML = cardsHtml;
+        dom.mobileCardsContainer.querySelectorAll('.sighting-card-tag-btn').forEach(btn => {
+            btn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                openTagModal(btn.dataset.plate || '', btn.dataset.specs || '');
+            });
+        });
     }
 }
 
@@ -1236,7 +1713,9 @@ function openModal(fileId, recordId) {
     if (!item) return;
     
     // Set text elements
+    state.activeImageModalPlate = item.plate_number || '';
     dom.modalPlate.innerText = item.plate_number || 'UNKNOWN';
+    updateImageModalTagUI(state.activeImageModalPlate);
     
     const confidence = item.confidence ? parseFloat(item.confidence) : null;
     dom.modalConfidence.innerText = confidence ? `${confidence.toFixed(1)}%` : '---';
@@ -1284,6 +1763,7 @@ function openModal(fileId, recordId) {
 function closeModal() {
     dom.imageModal.classList.remove('active');
     dom.modalImage.src = '';
+    state.activeImageModalPlate = '';
     resetImageZoom();
 }
 

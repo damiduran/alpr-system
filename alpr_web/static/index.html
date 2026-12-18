@@ -299,9 +299,65 @@
                             <span id="modal-timestamp">---</span>
                         </div>
                     </div>
+                    <div class="modal-tag-row">
+                        <div class="info-item">
+                            <label>Vehicle Tag / Watchlist</label>
+                            <div id="modal-tag-display" class="modal-tag-display">
+                                <span class="tag-untagged-label">Untagged</span>
+                            </div>
+                        </div>
+                        <button type="button" id="modal-tag-btn" class="btn btn-primary btn-sm hidden">
+                            <i class="fa-solid fa-tag"></i> <span>Tag Vehicle</span>
+                        </button>
+                    </div>
                 </div>
             </div>
         </div>
+
+        <!-- 4. VEHICLE TAG PICKER MODAL (MANAGER & ADMIN) -->
+        <div id="tag-modal" class="modal tag-modal-overlay" role="dialog" aria-modal="true" aria-labelledby="tag-modal-title">
+            <div class="tag-modal-dialog glass">
+                <div class="tag-modal-header">
+                    <div class="tag-modal-title-wrap">
+                        <h3 id="tag-modal-title"><i class="fa-solid fa-tags"></i> Tag Vehicle</h3>
+                        <div class="tag-modal-vehicle-summary">
+                            <span id="tag-modal-plate" class="plate-badge">---</span>
+                            <span id="tag-modal-specs" class="tag-modal-specs"></span>
+                        </div>
+                    </div>
+                    <button type="button" id="tag-modal-close" class="tag-modal-close-btn" aria-label="Close tag picker">
+                        &times;
+                    </button>
+                </div>
+
+                <div class="tag-modal-body">
+                    <p class="tag-modal-hint">Choose a category for this vehicle. <strong>Watchlist</strong> and <strong>Banned</strong> automatically trigger real-time Telegram alerts on future sightings.</p>
+                    <div id="tag-options-list" class="tag-options-list" role="radiogroup" aria-label="Available vehicle tags">
+                        <!-- Rendered dynamically from VEHICLE_TAG_OPTIONS -->
+                    </div>
+                    <div class="tag-notes-field">
+                        <label for="tag-notes-input">Notes <span class="optional-muted">(optional)</span></label>
+                        <input type="text" id="tag-notes-input" maxlength="200" placeholder="e.g. Unit 402 resident, or warned in visitor bay B2">
+                    </div>
+                    <div id="tag-modal-feedback" class="tag-modal-feedback hidden" role="alert"></div>
+                </div>
+
+                <div class="tag-modal-footer">
+                    <button type="button" id="tag-remove-btn" class="btn btn-danger btn-sm hidden">
+                        <i class="fa-solid fa-tag"></i> <span>Remove Tag</span>
+                    </button>
+                    <div class="tag-modal-footer-right">
+                        <button type="button" id="tag-cancel-btn" class="btn btn-secondary btn-sm">Cancel</button>
+                        <button type="button" id="tag-save-btn" class="btn btn-primary btn-sm" disabled>
+                            <i class="fa-solid fa-check"></i> <span>Save Tag</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- Subtle Toast Notification -->
+        <div id="alpr-toast" class="alpr-toast hidden" role="status" aria-live="polite"></div>
     </div>
 
     <!-- Frontend logic -->

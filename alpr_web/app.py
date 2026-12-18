@@ -611,6 +611,13 @@ def get_detections():
     else:
         columns_list = []
         
+    # Index active vehicle tags by normalized plate for O(1) enrichment across sightings
+    tags_by_plate = {}
+    for tag in db.list_vehicle_tags():
+        norm_plate = "".join((tag.get("plate_number") or "").upper().split())
+        if norm_plate:
+            tags_by_plate[norm_plate] = tag
+
     processed = []
     for item in raw_detections:
         # Resolve vehicle photo filename
@@ -618,7 +625,10 @@ def get_detections():
         file_id = None
         if image_path:
             file_id = os.path.basename(image_path).replace('.jpg', '')
-            
+
+        norm_plate = "".join((item.get('plate_number') or "").upper().split())
+        tag_info = tags_by_plate.get(norm_plate)
+
         # Build base record
         record = {
             "id": item.get('id'),
@@ -632,12 +642,21 @@ def get_detections():
             "year": item.get('year'),
             "detection_date": item.get('detection_date'),
             "detection_time": item.get('detection_time'),
-            "file_id": file_id
+            "file_id": file_id,
+            "tag_category": tag_info.get("category") if tag_info else None,
+            "tag_notes": tag_info.get("notes") if tag_info else "",
+            "alert_on_sighting": tag_info.get("alert_on_sighting") if tag_info else 0,
         }
         
-        # If columns_list is specified, filter keys (always keep id and file_id for table UI actions)
+        # If columns_list is specified, filter keys (always keep id, file_id & tag metadata for UI actions)
         if columns_list:
-            filtered_record = {"id": record["id"], "file_id": record["file_id"]}
+            filtered_record = {
+                "id": record["id"],
+                "file_id": record["file_id"],
+                "tag_category": record["tag_category"],
+                "tag_notes": record["tag_notes"],
+                "alert_on_sighting": record["alert_on_sighting"],
+            }
             for col in columns_list:
                 if col in record:
                     filtered_record[col] = record[col]

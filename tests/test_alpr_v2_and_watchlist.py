@@ -102,6 +102,13 @@ class TestALPRv2AnalyticsAndWatchlist(unittest.TestCase):
         bad_cat = alpr_mcp_server.tag_vehicle("ABC123", "INVALID_TAG")
         self.assertIn("Invalid category", bad_cat)
 
+        # 7. Remove vehicle tag via MCP v2 tool
+        rm_ok = alpr_mcp_server.remove_vehicle_tag("XYZ999")
+        self.assertIn("Removed tag", rm_ok)
+        self.assertIsNone(self.db.get_vehicle_tag("XYZ999"))
+        rm_missing = alpr_mcp_server.remove_vehicle_tag("NOPE99")
+        self.assertIn("No active tag", rm_missing)
+
     def test_watchlist_alert_notifies_admins_only_for_alert_tags(self):
         self.db.upsert_authorized_email("damiduran@gmail.com", "ADMIN", telegram_id="8685332424")
         self.db.upsert_vehicle_tag("BAD777", "BANNED", notes="Repeat tailgater")
@@ -153,12 +160,24 @@ class TestALPRv2AnalyticsAndWatchlist(unittest.TestCase):
             sess["role"] = "MANAGER"
         res_post = self.client.post(
             "/api/tags",
-            json={"plate_number": "TEST1", "category": "WATCHLIST", "notes": "Check visitor permit"},
+            json={"plate_number": "ABC123", "category": "WATCHLIST", "notes": "Check visitor permit"},
         )
         self.assertEqual(res_post.status_code, 200)
         self.assertEqual(res_post.get_json()["tag"]["alert_on_sighting"], 1)
 
-        res_del = self.client.delete("/api/tags?plate_number=TEST1")
+        # GET /api/detections must include enriched tag metadata even when columns filter is used
+        res_det = self.client.get("/api/detections?columns=plate_number,detection_date")
+        self.assertEqual(res_det.status_code, 200)
+        det_rows = res_det.get_json()
+        abc_rows = [r for r in det_rows if r.get("plate_number") == "ABC123"]
+        xyz_rows = [r for r in det_rows if r.get("plate_number") == "XYZ999"]
+        self.assertTrue(len(abc_rows) >= 1)
+        self.assertEqual(abc_rows[0]["tag_category"], "WATCHLIST")
+        self.assertEqual(abc_rows[0]["tag_notes"], "Check visitor permit")
+        self.assertEqual(abc_rows[0]["alert_on_sighting"], 1)
+        self.assertIsNone(xyz_rows[0]["tag_category"])
+
+        res_del = self.client.delete("/api/tags?plate_number=ABC123")
         self.assertEqual(res_del.status_code, 200)
 
     def test_authorised_tag_alias_and_legacy_contractor_migration(self):

@@ -1313,6 +1313,102 @@ header .brand h2 span {
     transition: width 0.35s cubic-bezier(0.25, 0.8, 0.25, 1);
 }
 
+/* Admin-Only: Submissions by User Panel */
+.admin-section-pill {
+    font-size: 0.65rem;
+    padding: 2px 7px;
+    margin-left: 6px;
+    vertical-align: middle;
+}
+
+.user-submission-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 12px 14px;
+    border-radius: var(--border-radius-md);
+    background: hsla(40, 30%, 100%, 0.65);
+    border: 1px solid var(--color-glass-border);
+    cursor: pointer;
+    transition: var(--transition-smooth);
+    min-width: 0;
+}
+
+.user-submission-card:hover {
+    background: hsla(40, 30%, 100%, 0.92);
+    border-color: hsla(41, 73%, 43%, 0.35);
+    transform: translateY(-1px);
+    box-shadow: 0 8px 20px -10px hsla(40, 20%, 25%, 0.16);
+}
+
+.user-submission-card.active-filter {
+    background: hsla(41, 73%, 43%, 0.1);
+    border-color: var(--color-primary);
+    box-shadow: 0 0 0 2px hsla(41, 73%, 43%, 0.18);
+}
+
+.user-submission-main {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+}
+
+.user-submission-info {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.user-submission-name-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+}
+
+.user-submission-name {
+    font-family: 'Outfit', sans-serif;
+    font-size: 0.94rem;
+    font-weight: 700;
+    color: var(--color-text-main);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 100%;
+}
+
+.user-sub-handle {
+    font-size: 0.78rem;
+    color: var(--color-text-muted);
+}
+
+.role-badge.unlinked {
+    background: hsla(40, 15%, 45%, 0.12);
+    border: 1px solid hsla(40, 15%, 45%, 0.25);
+    color: var(--color-text-muted);
+}
+
+.user-submissions-legacy-note {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 12px;
+    border-radius: var(--border-radius-md);
+    background: hsla(40, 20%, 94%, 0.7);
+    border: 1px dashed var(--color-glass-border);
+    font-size: 0.8rem;
+    color: var(--color-text-muted);
+}
+
+.user-submissions-legacy-note i {
+    color: var(--color-primary);
+    flex-shrink: 0;
+}
+
 /* ==========================================================================
    Data Table Section
    ========================================================================== */

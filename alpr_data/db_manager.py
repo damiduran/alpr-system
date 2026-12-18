@@ -53,7 +53,10 @@ class DBManager:
             detection_date TEXT,
             detection_time TEXT,
             image_path TEXT,
-            raw_json TEXT
+            raw_json TEXT,
+            submitted_by_telegram_id TEXT DEFAULT '',
+            submitted_by_email TEXT DEFAULT '',
+            submitted_by_name TEXT DEFAULT ''
         );
         """
         authorized_emails_schema = """
@@ -87,6 +90,16 @@ class DBManager:
                 existing_cols = [row[1] for row in cursor.fetchall()]
                 if "telegram_id" not in existing_cols:
                     conn.execute("ALTER TABLE authorized_emails ADD COLUMN telegram_id TEXT")
+
+                # Safe idempotent migration for submitter tracking on existing detections tables
+                cursor.execute("PRAGMA table_info(detections)")
+                det_cols = [row[1] for row in cursor.fetchall()]
+                if "submitted_by_telegram_id" not in det_cols:
+                    conn.execute("ALTER TABLE detections ADD COLUMN submitted_by_telegram_id TEXT DEFAULT ''")
+                if "submitted_by_email" not in det_cols:
+                    conn.execute("ALTER TABLE detections ADD COLUMN submitted_by_email TEXT DEFAULT ''")
+                if "submitted_by_name" not in det_cols:
+                    conn.execute("ALTER TABLE detections ADD COLUMN submitted_by_name TEXT DEFAULT ''")
 
                 # Safe idempotent migration: upgrade legacy lowercase ('viewer', 'manager', 'admin')
                 # to canonical Evergrand roles ('COMMITTEE', 'MANAGER', 'ADMIN')
@@ -231,6 +244,26 @@ class DBManager:
             print(f"Error checking Telegram ID authorization: {e}")
             return False
 
+    def get_user_by_telegram_id(self, telegram_id):
+        """Returns the authorized_emails record linked to a numeric Telegram user ID, or None."""
+        tg_str = str(telegram_id or '').strip()
+        if not tg_str:
+            return None
+        try:
+            with self._get_connection() as conn:
+                conn.row_factory = sqlite3.Row
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT email, role, COALESCE(telegram_id, '') AS telegram_id "
+                    "FROM authorized_emails WHERE TRIM(COALESCE(telegram_id, '')) = ? LIMIT 1",
+                    (tg_str,)
+                )
+                row = cursor.fetchone()
+                return dict(row) if row else None
+        except Exception as e:
+            print(f"Error fetching user by Telegram ID: {e}")
+            return None
+
     def list_authorized_emails(self):
         query = """
         SELECT id, email, role, COALESCE(telegram_id, '') AS telegram_id, added_at
@@ -302,24 +335,32 @@ class DBManager:
     def insert_detection(self, plate_number, confidence=None, vehicle_make=None, 
                          vehicle_model=None, vehicle_color=None, body_type=None,
                          orientation=None, year=None, detection_date=None, 
-                         detection_time=None, image_path=None, raw_json=None):
+                         detection_time=None, image_path=None, raw_json=None,
+                         submitted_by_telegram_id=None, submitted_by_email=None,
+                         submitted_by_name=None):
         query = """
         INSERT INTO detections (
             plate_number, confidence, vehicle_make, vehicle_model, 
             vehicle_color, body_type, orientation, year,
-            detection_date, detection_time, image_path, raw_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            detection_date, detection_time, image_path, raw_json,
+            submitted_by_telegram_id, submitted_by_email, submitted_by_name
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         if isinstance(raw_json, dict):
             raw_json = json.dumps(raw_json)
-            
+
+        tg_id_clean = str(submitted_by_telegram_id or '').strip()
+        email_clean = str(submitted_by_email or '').strip().lower()
+        name_clean = str(submitted_by_name or '').strip()
+
         try:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute(query, (
                     plate_number, confidence, vehicle_make, vehicle_model,
                     vehicle_color, body_type, orientation, year,
-                    detection_date, detection_time, image_path, raw_json
+                    detection_date, detection_time, image_path, raw_json,
+                    tg_id_clean, email_clean, name_clean
                 ))
                 return cursor.lastrowid
         except Exception as e:
@@ -351,20 +392,84 @@ class DBManager:
             return []
 
     def search_by_plate(self, plate_number):
-        clean_query = "".join((plate_number or "").strip().upper().split())
-        query = """
-        SELECT * FROM detections
-        WHERE UPPER(REPLACE(TRIM(COALESCE(plate_number, '')), ' ', '')) LIKE ?
-        ORDER BY detection_date DESC, detection_time DESC, id DESC
+        return self.get_detections_filtered(plate_number=plate_number)
+
+    def get_detections_filtered(self, plate_number="", submitted_by="", days=None, now=None):
         """
+        Fetches detections optionally filtered by normalized plate substring,
+        canonical submitter (email, Telegram ID, or Telegram display name — resolving
+        linked authorized_emails accounts cleanly), and/or rolling Sydney-local timeframe.
+        """
+        clauses = []
+        params = []
+
+        clean_plate = "".join((plate_number or "").strip().upper().split())
+        if clean_plate:
+            clauses.append("UPPER(REPLACE(TRIM(COALESCE(plate_number, '')), ' ', '')) LIKE ?")
+            params.append(f"%{clean_plate}%")
+
+        if days is not None:
+            bounded_days = max(1, min(int(days), 3650))
+            ref_now = now if now is not None else datetime.now(SYDNEY_TZ)
+            cutoff_date = (ref_now - timedelta(days=bounded_days)).strftime("%Y-%m-%d")
+            clauses.append("detection_date IS NOT NULL AND TRIM(detection_date) != '' AND detection_date >= ?")
+            params.append(cutoff_date)
+
+        clean_sub = (submitted_by or "").strip()
         try:
             with self._get_connection() as conn:
                 conn.row_factory = sqlite3.Row
                 cursor = conn.cursor()
-                cursor.execute(query, (f"%{clean_query}%",))
+
+                if clean_sub:
+                    sub_lower = clean_sub.lower()
+                    matched_emails = set()
+                    matched_tgs = set()
+
+                    if "@" in sub_lower:
+                        matched_emails.add(sub_lower)
+                        cursor.execute(
+                            "SELECT TRIM(COALESCE(telegram_id, '')) AS tid FROM authorized_emails WHERE LOWER(TRIM(email)) = ?",
+                            (sub_lower,),
+                        )
+                        for r in cursor.fetchall():
+                            if r["tid"]:
+                                matched_tgs.add(r["tid"])
+                    elif clean_sub.isdigit():
+                        matched_tgs.add(clean_sub)
+                        cursor.execute(
+                            "SELECT LOWER(TRIM(email)) AS email FROM authorized_emails WHERE TRIM(COALESCE(telegram_id, '')) = ?",
+                            (clean_sub,),
+                        )
+                        for r in cursor.fetchall():
+                            if r["email"]:
+                                matched_emails.add(r["email"])
+
+                    sub_parts = []
+                    if matched_emails:
+                        ph = ",".join("?" for _ in matched_emails)
+                        sub_parts.append(f"LOWER(TRIM(COALESCE(submitted_by_email, ''))) IN ({ph})")
+                        params.extend(sorted(matched_emails))
+                    if matched_tgs:
+                        ph = ",".join("?" for _ in matched_tgs)
+                        sub_parts.append(f"TRIM(COALESCE(submitted_by_telegram_id, '')) IN ({ph})")
+                        params.extend(sorted(matched_tgs))
+                    if not sub_parts:
+                        sub_parts.append("LOWER(TRIM(COALESCE(submitted_by_name, ''))) = ?")
+                        params.append(sub_lower)
+
+                    clauses.append("(" + " OR ".join(sub_parts) + ")")
+
+                where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                query = f"""
+                SELECT * FROM detections
+                {where_sql}
+                ORDER BY detection_date DESC, detection_time DESC, id DESC
+                """
+                cursor.execute(query, tuple(params))
                 return [dict(row) for row in cursor.fetchall()]
         except Exception as e:
-            print(f"Error searching by plate: {e}")
+            print(f"Error fetching filtered detections: {e}")
             return []
 
     def delete_detections(self, ids):
@@ -388,12 +493,25 @@ class DBManager:
 
     def get_admin_telegram_ids(self):
         """Returns deduplicated numeric Telegram user IDs for all ADMIN accounts."""
+        return self._get_telegram_ids_for_roles(("ADMIN",))
+
+    def get_watchlist_alert_telegram_ids(self):
+        """Returns deduplicated numeric Telegram user IDs for ADMIN and MANAGER accounts."""
+        return self._get_telegram_ids_for_roles(("ADMIN", "MANAGER"))
+
+    def _get_telegram_ids_for_roles(self, roles):
+        """Returns deduplicated numeric Telegram user IDs matching the requested canonical roles."""
+        clean_roles = tuple(str(r).strip().upper() for r in roles if str(r).strip())
+        if not clean_roles:
+            return []
+        placeholders = ",".join("?" for _ in clean_roles)
         try:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute(
-                    "SELECT telegram_id FROM authorized_emails "
-                    "WHERE role = 'ADMIN' AND telegram_id IS NOT NULL AND TRIM(telegram_id) != ''"
+                    f"SELECT telegram_id FROM authorized_emails "
+                    f"WHERE role IN ({placeholders}) AND telegram_id IS NOT NULL AND TRIM(telegram_id) != ''",
+                    clean_roles,
                 )
                 ids = []
                 for row in cursor.fetchall():
@@ -402,7 +520,7 @@ class DBManager:
                         ids.append(tid)
                 return ids
         except Exception as e:
-            print(f"Error fetching admin Telegram IDs: {e}")
+            print(f"Error fetching Telegram IDs for roles {clean_roles}: {e}")
             return []
 
     def upsert_vehicle_tag(
@@ -910,6 +1028,172 @@ class DBManager:
                 "unique_vehicles": 0,
                 "featured_vehicles": 0,
                 "vehicles": [],
+            }
+
+    def get_submissions_by_user(self, days=30, now=None):
+        """
+        Aggregates ALPR submission quantities per user over a rolling Sydney-local timeframe
+        (`days=7|15|30|60|90`, or `days=None` for All Time), matching `get_top_vehicles()` cutoffs.
+        Resolves canonical Evergrand email & role via `authorized_emails` when a Telegram ID is linked,
+        and separately counts legacy sightings recorded prior to submitter attribution.
+        """
+        if days is None:
+            bounded_days = None
+            cutoff_date = None
+        else:
+            bounded_days = max(1, min(int(days), 3650))
+            ref_now = now if now is not None else datetime.now(SYDNEY_TZ)
+            cutoff_date = (ref_now - timedelta(days=bounded_days)).strftime("%Y-%m-%d")
+
+        date_clause = ""
+        date_params = []
+        if cutoff_date is not None:
+            date_clause = "WHERE d.detection_date IS NOT NULL AND TRIM(d.detection_date) != '' AND d.detection_date >= ?"
+            date_params.append(cutoff_date)
+
+        sql = f"""
+            SELECT
+                d.id,
+                UPPER(REPLACE(TRIM(COALESCE(d.plate_number, '')), ' ', '')) AS norm_plate,
+                COALESCE(d.detection_date, '') AS detection_date,
+                COALESCE(d.detection_time, '') AS detection_time,
+                TRIM(COALESCE(d.submitted_by_telegram_id, '')) AS submitted_by_telegram_id,
+                LOWER(TRIM(COALESCE(d.submitted_by_email, ''))) AS submitted_by_email,
+                TRIM(COALESCE(d.submitted_by_name, '')) AS submitted_by_name
+            FROM detections d
+            {date_clause}
+            ORDER BY COALESCE(d.detection_date, '') ASC, COALESCE(d.detection_time, '') ASC, d.id ASC
+        """
+
+        try:
+            with self._get_connection() as conn:
+                conn.row_factory = sqlite3.Row
+                cursor = conn.cursor()
+                cursor.execute(
+                    "SELECT LOWER(TRIM(email)) AS email, UPPER(TRIM(role)) AS role, "
+                    "TRIM(COALESCE(telegram_id, '')) AS telegram_id FROM authorized_emails"
+                )
+                auth_rows = cursor.fetchall()
+                by_email = {}
+                by_tg = {}
+                for ar in auth_rows:
+                    info = {"email": ar["email"], "role": ar["role"], "telegram_id": ar["telegram_id"]}
+                    if info["email"]:
+                        by_email[info["email"]] = info
+                    if info["telegram_id"]:
+                        by_tg[info["telegram_id"]] = info
+
+                cursor.execute(sql, tuple(date_params))
+                det_rows = cursor.fetchall()
+
+            total_submissions = len(det_rows)
+            unattributed_submissions = 0
+            grouped = {}
+
+            for row in det_rows:
+                raw_tg = row["submitted_by_telegram_id"]
+                raw_email = row["submitted_by_email"]
+                raw_name = row["submitted_by_name"]
+
+                if not raw_tg and not raw_email and not raw_name:
+                    unattributed_submissions += 1
+                    continue
+
+                # Resolve canonical account from authorized_emails when possible
+                auth_match = by_tg.get(raw_tg) if raw_tg else None
+                if auth_match is None and raw_email:
+                    auth_match = by_email.get(raw_email)
+
+                resolved_email = (auth_match["email"] if auth_match else raw_email) or ""
+                resolved_role = (auth_match["role"] if auth_match else "UNLINKED")
+                resolved_tg = (auth_match["telegram_id"] if auth_match and auth_match["telegram_id"] else raw_tg) or ""
+
+                if resolved_email:
+                    group_key = f"email:{resolved_email}"
+                    display_name = resolved_email
+                elif resolved_tg:
+                    group_key = f"tg:{resolved_tg}"
+                    display_name = raw_name or f"Telegram #{resolved_tg}"
+                else:
+                    group_key = f"name:{raw_name.lower()}"
+                    display_name = raw_name
+
+                entry = grouped.get(group_key)
+                if entry is None:
+                    entry = {
+                        "display_name": display_name,
+                        "email": resolved_email,
+                        "telegram_id": resolved_tg,
+                        "telegram_name": raw_name,
+                        "role": resolved_role,
+                        "submission_count": 0,
+                        "plates": set(),
+                        "dates": set(),
+                        "first_submission": "",
+                        "last_submission": "",
+                    }
+                    grouped[group_key] = entry
+
+                entry["submission_count"] += 1
+                if raw_name and not entry["telegram_name"]:
+                    entry["telegram_name"] = raw_name
+                if row["norm_plate"]:
+                    entry["plates"].add(row["norm_plate"])
+                det_date = (row["detection_date"] or "").strip()
+                det_time = (row["detection_time"] or "").strip()
+                if det_date:
+                    entry["dates"].add(det_date)
+                ts_str = f"{det_date} {det_time}".strip()
+                if ts_str:
+                    if not entry["first_submission"] or ts_str < entry["first_submission"]:
+                        entry["first_submission"] = ts_str
+                    if not entry["last_submission"] or ts_str >= entry["last_submission"]:
+                        entry["last_submission"] = ts_str
+
+            attributed_submissions = total_submissions - unattributed_submissions
+            users = []
+            for entry in grouped.values():
+                count = entry["submission_count"]
+                share_base = total_submissions if total_submissions > 0 else 1
+                users.append({
+                    "display_name": entry["display_name"],
+                    "email": entry["email"],
+                    "telegram_id": entry["telegram_id"],
+                    "telegram_name": entry["telegram_name"],
+                    "role": entry["role"],
+                    "submission_count": count,
+                    "share_pct": round((count / share_base) * 100.0, 1),
+                    "unique_plates": len(entry["plates"]),
+                    "active_days": len(entry["dates"]),
+                    "first_submission": entry["first_submission"],
+                    "last_submission": entry["last_submission"],
+                })
+
+            users.sort(key=lambda u: u["display_name"].lower())
+            users.sort(key=lambda u: u["last_submission"] or "", reverse=True)
+            users.sort(key=lambda u: (u["submission_count"], u["unique_plates"]), reverse=True)
+            for idx, item in enumerate(users, start=1):
+                item["rank"] = idx
+
+            return {
+                "days": bounded_days,
+                "cutoff_date": cutoff_date,
+                "total_submissions": total_submissions,
+                "attributed_submissions": attributed_submissions,
+                "unattributed_submissions": unattributed_submissions,
+                "active_submitters": len(users),
+                "users": users,
+            }
+        except Exception as e:
+            print(f"Error querying submissions by user: {e}")
+            return {
+                "days": bounded_days,
+                "cutoff_date": cutoff_date,
+                "total_submissions": 0,
+                "attributed_submissions": 0,
+                "unattributed_submissions": 0,
+                "active_submitters": 0,
+                "users": [],
             }
 
 if __name__ == "__main__":

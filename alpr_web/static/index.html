@@ -227,13 +227,48 @@
                     </div>
                 </section>
 
+                <!-- Admin-Only: Submissions per User Analytics (7d / 15d / 30d / 60d / 90d / All Time) -->
+                <section id="user-submissions-section" class="top-vehicles-panel user-submissions-panel glass hidden" aria-label="Submissions by user">
+                    <div class="top-vehicles-header">
+                        <div class="top-vehicles-title-group">
+                            <h3>
+                                <i class="fa-solid fa-chart-column"></i> Submissions by User
+                                <span class="role-badge admin admin-section-pill">Admin</span>
+                            </h3>
+                            <p id="user-submissions-summary" class="top-vehicles-subtitle">Loading submission activity...</p>
+                        </div>
+                        <div class="top-vehicles-controls">
+                            <div id="user-submissions-timeframes" class="timeframe-switcher" role="tablist" aria-label="Submission timeframe">
+                                <button type="button" class="timeframe-btn" data-window="7d" role="tab" aria-selected="false">7 Days</button>
+                                <button type="button" class="timeframe-btn" data-window="15d" role="tab" aria-selected="false">15 Days</button>
+                                <button type="button" class="timeframe-btn active" data-window="30d" role="tab" aria-selected="true">30 Days</button>
+                                <button type="button" class="timeframe-btn" data-window="60d" role="tab" aria-selected="false">60 Days</button>
+                                <button type="button" class="timeframe-btn" data-window="90d" role="tab" aria-selected="false">90 Days</button>
+                                <button type="button" class="timeframe-btn" data-window="all" role="tab" aria-selected="false">All Time</button>
+                            </div>
+                            <button type="button" id="toggle-user-submissions-btn" class="btn btn-glass btn-icon-toggle" aria-expanded="true" aria-label="Toggle submissions by user panel" title="Collapse / expand">
+                                <i class="fa-solid fa-chevron-up"></i>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div id="user-submissions-body" class="top-vehicles-body">
+                        <div id="user-submissions-list" class="top-vehicles-grid user-submissions-grid">
+                            <div class="top-vehicles-empty">Loading submission activity...</div>
+                        </div>
+                        <div id="user-submissions-legacy-note" class="user-submissions-legacy-note hidden"></div>
+                    </div>
+                </section>
+
                 <!-- Data Table Card (Desktop Table + Mobile Touch Cards) -->
                 <section id="detections-section" class="table-container glass">
                     <div id="top-vehicles-filter-hint" class="table-filter-banner hidden" role="status" aria-live="polite">
                         <div class="table-filter-status">
                             <span class="filter-status-pill"><i class="fa-solid fa-filter"></i> Filtered</span>
                             <span class="filter-status-text">
-                                Sightings list filtered by plate <strong id="active-filter-plate" class="plate-badge"></strong>
+                                <span id="active-filter-prefix">Sightings list filtered by plate</span>
+                                <strong id="active-filter-plate" class="plate-badge"></strong>
+                                <span id="active-filter-extra" class="filter-count-muted"></span>
                                 <span id="active-filter-count" class="filter-count-muted"></span>
                             </span>
                         </div>
@@ -331,7 +366,7 @@
                 </div>
 
                 <div class="tag-modal-body">
-                    <p class="tag-modal-hint">Choose a category for this vehicle. <strong>Watchlist</strong> and <strong>Banned</strong> automatically trigger real-time Telegram alerts on future sightings.</p>
+                    <p class="tag-modal-hint">Choose a category for this vehicle. <strong>Watchlist</strong> and <strong>Banned</strong> automatically trigger real-time Telegram alerts to Admins &amp; Managers on future sightings.</p>
                     <div id="tag-options-list" class="tag-options-list" role="radiogroup" aria-label="Available vehicle tags">
                         <!-- Rendered dynamically from VEHICLE_TAG_OPTIONS -->
                     </div>

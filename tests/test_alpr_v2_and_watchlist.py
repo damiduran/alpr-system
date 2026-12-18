@@ -111,6 +111,8 @@ class TestALPRv2AnalyticsAndWatchlist(unittest.TestCase):
 
     def test_watchlist_alert_notifies_admins_only_for_alert_tags(self):
         self.db.upsert_authorized_email("damiduran@gmail.com", "ADMIN", telegram_id="8685332424")
+        self.db.upsert_authorized_email("admin@evergrand.info", "MANAGER", telegram_id="8825085808")
+        self.db.upsert_authorized_email("comm1@gmail.com", "COMMITTEE", telegram_id="333333333")
         self.db.upsert_vehicle_tag("BAD777", "BANNED", notes="Repeat tailgater")
         self.db.upsert_vehicle_tag("RES101", "RESIDENT", notes="Unit 402 resident")
 
@@ -119,15 +121,17 @@ class TestALPRv2AnalyticsAndWatchlist(unittest.TestCase):
         agent.authorized_users = [8685332424]
         agent.bot = MagicMock()
 
-        # BANNED plate triggers Admin Telegram alert
+        # BANNED plate triggers Telegram alerts to BOTH ADMIN and MANAGER (and NOT COMMITTEE)
         sent_banned = agent.check_and_notify_watchlist(
             {"plate": "BAD777", "color": "Red", "make": "Ford", "model": "Ranger"},
             "2026-11-29",
             "20:15:00",
         )
-        self.assertEqual(sent_banned, 1)
-        agent.bot.send_message.assert_called_once()
-        alert_body = agent.bot.send_message.call_args.args[1]
+        self.assertEqual(sent_banned, 2)
+        self.assertEqual(agent.bot.send_message.call_count, 2)
+        notified_ids = {call.args[0] for call in agent.bot.send_message.call_args_list}
+        self.assertEqual(notified_ids, {8685332424, 8825085808})
+        alert_body = agent.bot.send_message.call_args_list[0].args[1]
         self.assertIn("WATCHLIST ALERT", alert_body)
         self.assertIn("BAD777", alert_body)
 
@@ -140,6 +144,96 @@ class TestALPRv2AnalyticsAndWatchlist(unittest.TestCase):
         )
         self.assertEqual(sent_res, 0)
         agent.bot.send_message.assert_not_called()
+
+    def test_user_submissions_analytics_timeframes_and_admin_only_rbac(self):
+        self.db.upsert_authorized_email("damiduran@gmail.com", "ADMIN", telegram_id="8685332424")
+        self.db.upsert_authorized_email("admin@evergrand.info", "MANAGER", telegram_id="8825085808")
+        self.db.upsert_authorized_email("comm1@gmail.com", "COMMITTEE", telegram_id="333333333")
+
+        today = datetime.now().strftime("%Y-%m-%d")
+        d10 = (datetime.now() - timedelta(days=10)).strftime("%Y-%m-%d")
+        d45 = (datetime.now() - timedelta(days=45)).strftime("%Y-%m-%d")
+
+        # Manager submits 2 recent (within 7d) + 1 at 10d ago
+        self.db.insert_detection(
+            plate_number="MGR001", detection_date=today, detection_time="09:00:00",
+            submitted_by_telegram_id="8825085808", submitted_by_email="admin@evergrand.info", submitted_by_name="Building Manager",
+        )
+        self.db.insert_detection(
+            plate_number="MGR002", detection_date=today, detection_time="10:00:00",
+            submitted_by_telegram_id="8825085808", submitted_by_email="admin@evergrand.info", submitted_by_name="Building Manager",
+        )
+        self.db.insert_detection(
+            plate_number="MGR001", detection_date=d10, detection_time="11:00:00",
+            submitted_by_telegram_id="8825085808", submitted_by_name="Building Manager",
+        )
+        # Admin submits 1 at 45d ago (visible in 60d/90d/all, excluded in 7d/30d)
+        self.db.insert_detection(
+            plate_number="ADM001", detection_date=d45, detection_time="12:00:00",
+            submitted_by_telegram_id="8685332424", submitted_by_email="damiduran@gmail.com", submitted_by_name="Damian",
+        )
+
+        # RBAC: COMMITTEE and MANAGER are forbidden (403)
+        for role_name, email in (("COMMITTEE", "comm1@gmail.com"), ("MANAGER", "admin@evergrand.info")):
+            with self.client.session_transaction() as sess:
+                sess["user_id"] = email
+                sess["username"] = email
+                sess["role"] = role_name
+            self.assertEqual(self.client.get("/api/analytics/user-submissions?window=30d").status_code, 403)
+
+        # ADMIN gets 200 across all consistent timeframes
+        with self.client.session_transaction() as sess:
+            sess["user_id"] = "damiduran@gmail.com"
+            sess["username"] = "damiduran@gmail.com"
+            sess["role"] = "ADMIN"
+
+        # 7d: Manager has 2, plus 4 unattributed seeded detections from setUp
+        r7 = self.client.get("/api/analytics/user-submissions?window=7d")
+        self.assertEqual(r7.status_code, 200)
+        d7_json = r7.get_json()
+        self.assertEqual(d7_json["window"], "7d")
+        self.assertEqual(d7_json["active_submitters"], 1)
+        self.assertEqual(d7_json["users"][0]["email"], "admin@evergrand.info")
+        self.assertEqual(d7_json["users"][0]["submission_count"], 2)
+        self.assertEqual(d7_json["unattributed_submissions"], 4)
+
+        # 30d: Manager has 3 (2 today + 1 at 10d ago)
+        r30 = self.client.get("/api/analytics/user-submissions?window=30d")
+        self.assertEqual(r30.status_code, 200)
+        self.assertEqual(r30.get_json()["users"][0]["submission_count"], 3)
+        self.assertEqual(r30.get_json()["users"][0]["unique_plates"], 2)
+
+        # 60d: Manager (3) and Admin (1) both appear
+        r60 = self.client.get("/api/analytics/user-submissions?window=60d")
+        self.assertEqual(r60.status_code, 200)
+        d60_json = r60.get_json()
+        self.assertEqual(d60_json["active_submitters"], 2)
+        self.assertEqual([u["email"] for u in d60_json["users"]], ["admin@evergrand.info", "damiduran@gmail.com"])
+
+        # Invalid window rejected cleanly
+        self.assertEqual(self.client.get("/api/analytics/user-submissions?window=999d").status_code, 400)
+
+        # ADMIN can filter /api/detections by submitter + window (matches card counts 1-to-1)
+        det_mgr_7d = self.client.get("/api/detections?submitted_by=admin@evergrand.info&window=7d")
+        self.assertEqual(det_mgr_7d.status_code, 200)
+        self.assertEqual(len(det_mgr_7d.get_json()), 2)
+
+        det_mgr_30d = self.client.get("/api/detections?submitted_by=admin@evergrand.info&window=30d")
+        self.assertEqual(det_mgr_30d.status_code, 200)
+        self.assertEqual(len(det_mgr_30d.get_json()), 3)
+
+        det_adm_60d = self.client.get("/api/detections?submitted_by=damiduran@gmail.com&window=60d")
+        self.assertEqual(det_adm_60d.status_code, 200)
+        self.assertEqual([r["plate_number"] for r in det_adm_60d.get_json()], ["ADM001"])
+
+        # Non-ADMIN cannot filter by submitted_by (parameter ignored; returns full list)
+        with self.client.session_transaction() as sess:
+            sess["user_id"] = "admin@evergrand.info"
+            sess["username"] = "admin@evergrand.info"
+            sess["role"] = "MANAGER"
+        det_mgr_ignored = self.client.get("/api/detections?submitted_by=damiduran@gmail.com&window=60d")
+        self.assertEqual(det_mgr_ignored.status_code, 200)
+        self.assertEqual(len(det_mgr_ignored.get_json()), 8)
 
     def test_rest_tags_api_rbac(self):
         # COMMITTEE can GET /api/tags, blocked (403) on POST/DELETE

@@ -22,6 +22,10 @@ const state = {
     topVehiclesWindow: '30d',
     topVehiclesData: null,
     topVehiclesCollapsed: false,
+    userSubmissionsWindow: '30d',
+    userSubmissionsData: null,
+    userSubmissionsCollapsed: false,
+    submitterFilter: null, // { key, label, window }
     tagsByPlate: {},
     activeTagModal: {
         plate: '',
@@ -140,9 +144,19 @@ const dom = {
     topVehiclesList: document.getElementById('top-vehicles-list'),
     toggleTopVehiclesBtn: document.getElementById('toggle-top-vehicles-btn'),
     topVehiclesFilterHint: document.getElementById('top-vehicles-filter-hint'),
+    activeFilterPrefix: document.getElementById('active-filter-prefix'),
     activeFilterPlate: document.getElementById('active-filter-plate'),
+    activeFilterExtra: document.getElementById('active-filter-extra'),
     activeFilterCount: document.getElementById('active-filter-count'),
     clearTopFilterBtn: document.getElementById('clear-top-filter-btn'),
+
+    userSubmissionsSection: document.getElementById('user-submissions-section'),
+    userSubmissionsSummary: document.getElementById('user-submissions-summary'),
+    userSubmissionsTimeframes: document.getElementById('user-submissions-timeframes'),
+    userSubmissionsBody: document.getElementById('user-submissions-body'),
+    userSubmissionsList: document.getElementById('user-submissions-list'),
+    userSubmissionsLegacyNote: document.getElementById('user-submissions-legacy-note'),
+    toggleUserSubmissionsBtn: document.getElementById('toggle-user-submissions-btn'),
     
     imageModal: document.getElementById('image-modal'),
     modalImage: document.getElementById('modal-image'),
@@ -407,13 +421,48 @@ function registerEventListeners() {
         });
     }
 
-    // Clear Plate Filter triggered from Top Vehicles card
+    // Clear Plate / Submitter Filter triggered from Top Vehicles or Submissions by User card
     if (dom.clearTopFilterBtn) {
         dom.clearTopFilterBtn.addEventListener('click', () => {
             dom.searchPlate.value = '';
             state.searchQuery = '';
+            state.submitterFilter = null;
             updateTopVehicleActiveHighlight();
+            updateUserSubmissionActiveHighlight();
             fetchDetections();
+        });
+    }
+
+    // Admin-Only: Submissions by User Timeframe Switcher (7d / 15d / 30d / 60d / 90d / all)
+    if (dom.userSubmissionsTimeframes) {
+        dom.userSubmissionsTimeframes.addEventListener('click', (e) => {
+            const btn = e.target.closest('.timeframe-btn');
+            if (!btn) return;
+            const win = btn.dataset.window;
+            if (!win || win === state.userSubmissionsWindow) return;
+            state.userSubmissionsWindow = win;
+            dom.userSubmissionsTimeframes.querySelectorAll('.timeframe-btn').forEach(b => {
+                const isActive = b.dataset.window === win;
+                b.classList.toggle('active', isActive);
+                b.setAttribute('aria-selected', isActive ? 'true' : 'false');
+            });
+            fetchUserSubmissions(win);
+            if (state.submitterFilter) {
+                state.submitterFilter.window = win;
+                fetchDetections();
+            }
+        });
+    }
+
+    // Collapse / Expand Submissions by User Panel
+    if (dom.toggleUserSubmissionsBtn && dom.userSubmissionsBody) {
+        dom.toggleUserSubmissionsBtn.addEventListener('click', () => {
+            state.userSubmissionsCollapsed = !state.userSubmissionsCollapsed;
+            dom.userSubmissionsBody.classList.toggle('hidden', state.userSubmissionsCollapsed);
+            dom.toggleUserSubmissionsBtn.setAttribute('aria-expanded', state.userSubmissionsCollapsed ? 'false' : 'true');
+            dom.toggleUserSubmissionsBtn.innerHTML = state.userSubmissionsCollapsed
+                ? '<i class="fa-solid fa-chevron-down"></i>'
+                : '<i class="fa-solid fa-chevron-up"></i>';
         });
     }
 
@@ -422,6 +471,9 @@ function registerEventListeners() {
         fetchVehicleTags();
         fetchDetections();
         fetchTopVehicles();
+        if (state.user && (state.user.role || '').toUpperCase() === 'ADMIN') {
+            fetchUserSubmissions();
+        }
     });
 
     // Vehicle Tag Picker Modal Listeners
@@ -508,6 +560,9 @@ function registerEventListeners() {
                 
                 fetchDetections();
                 fetchTopVehicles();
+                if (state.user && (state.user.role || '').toUpperCase() === 'ADMIN') {
+                    fetchUserSubmissions();
+                }
             } else {
                 alert(data.error || 'Failed to delete records.');
             }
@@ -524,8 +579,16 @@ function registerEventListeners() {
         
         if (selectedIds.length > 0) {
             queryParams.append('ids', selectedIds.join(','));
-        } else if (state.searchQuery) {
-            queryParams.append('plate', state.searchQuery);
+        } else {
+            if (state.searchQuery) {
+                queryParams.append('plate', state.searchQuery);
+            }
+            if (state.submitterFilter && state.submitterFilter.key) {
+                queryParams.append('submitted_by', state.submitterFilter.key);
+                if (state.submitterFilter.window) {
+                    queryParams.append('window', state.submitterFilter.window);
+                }
+            }
         }
         window.location.href = `/api/detections/export?${queryParams.toString()}`;
     });
@@ -598,13 +661,21 @@ function transitionToDashboard(user) {
         dom.deleteBtn.classList.add('hidden');
     }
 
-    // Toggle Users & Permissions button based on role (ADMIN only)
+    // Toggle Users & Permissions button and Admin-Only Submissions panel based on role (ADMIN only)
     if (dom.usersBtn) {
         if (userRole === 'ADMIN') {
             dom.usersBtn.classList.remove('hidden');
         } else {
             dom.usersBtn.classList.add('hidden');
             if (dom.usersPanel) dom.usersPanel.classList.add('hidden');
+        }
+    }
+    if (dom.userSubmissionsSection) {
+        if (userRole === 'ADMIN') {
+            dom.userSubmissionsSection.classList.remove('hidden');
+        } else {
+            dom.userSubmissionsSection.classList.add('hidden');
+            state.userSubmissionsData = null;
         }
     }
     
@@ -614,6 +685,9 @@ function transitionToDashboard(user) {
     fetchVehicleTags();
     fetchDetections();
     fetchTopVehicles();
+    if (userRole === 'ADMIN') {
+        fetchUserSubmissions();
+    }
 }
 
 function transitionToLogin() {
@@ -621,6 +695,8 @@ function transitionToLogin() {
     state.detections = [];
     state.originalDetections = [];
     state.topVehiclesData = null;
+    state.userSubmissionsData = null;
+    state.submitterFilter = null;
     state.tagsByPlate = {};
     state.sortBy = null;
     state.sortOrder = 'none';
@@ -628,6 +704,7 @@ function transitionToLogin() {
     dom.deleteBtn.classList.add('hidden');
     if (dom.usersBtn) dom.usersBtn.classList.add('hidden');
     if (dom.usersPanel) dom.usersPanel.classList.add('hidden');
+    if (dom.userSubmissionsSection) dom.userSubmissionsSection.classList.add('hidden');
     dom.dashboardView.classList.remove('active');
     dom.loginView.classList.add('active');
     closeMobileNav();
@@ -1398,6 +1475,210 @@ function renderTopVehicles() {
     updateTopVehicleActiveHighlight();
 }
 
+// --- ADMIN-ONLY: SUBMISSIONS PER USER ANALYTICS (7d / 15d / 30d / 60d / 90d / ALL) ---
+
+async function fetchUserSubmissions(windowKey = state.userSubmissionsWindow) {
+    if (!state.user || (state.user.role || '').toUpperCase() !== 'ADMIN' || !dom.userSubmissionsList) return;
+    const targetWindow = windowKey || '30d';
+
+    try {
+        dom.userSubmissionsList.innerHTML = `<div class="top-vehicles-empty">Loading submission activity...</div>`;
+        if (dom.userSubmissionsLegacyNote) dom.userSubmissionsLegacyNote.classList.add('hidden');
+
+        const res = await fetch(`/api/analytics/user-submissions?window=${encodeURIComponent(targetWindow)}`);
+        if (!res.ok) {
+            if (res.status === 401) {
+                transitionToLogin();
+                return;
+            }
+            if (res.status === 403) {
+                if (dom.userSubmissionsSection) dom.userSubmissionsSection.classList.add('hidden');
+                return;
+            }
+            throw new Error('Failed to load user submission analytics');
+        }
+        const data = await res.json();
+        if (targetWindow !== state.userSubmissionsWindow) return;
+        state.userSubmissionsData = data;
+        renderUserSubmissions();
+    } catch (e) {
+        console.error('Failed to load user submissions:', e);
+        if (dom.userSubmissionsSummary) {
+            dom.userSubmissionsSummary.textContent = 'Unable to load submission summary.';
+        }
+        dom.userSubmissionsList.innerHTML = `<div class="top-vehicles-empty top-vehicles-error"><i class="fa-solid fa-circle-xmark"></i> Failed to load user submissions.</div>`;
+    }
+}
+
+function renderUserSubmissions() {
+    if (!dom.userSubmissionsList) return;
+    const data = state.userSubmissionsData;
+    const winLabel = TOP_WINDOW_LABELS[state.userSubmissionsWindow] || 'Selected period';
+
+    if (!data) {
+        dom.userSubmissionsList.innerHTML = `<div class="top-vehicles-empty">No submission data available.</div>`;
+        return;
+    }
+
+    const totalSubs = Number(data.total_submissions || 0);
+    const attributedSubs = Number(data.attributed_submissions || 0);
+    const unattributedSubs = Number(data.unattributed_submissions || 0);
+    const activeSubmitters = Number(data.active_submitters || 0);
+    const users = Array.isArray(data.users) ? data.users : [];
+
+    if (dom.userSubmissionsSummary) {
+        const subWord = totalSubs === 1 ? 'submission' : 'submissions';
+        const userWord = activeSubmitters === 1 ? 'active user' : 'active users';
+        dom.userSubmissionsSummary.textContent = `${activeSubmitters} ${userWord} · ${totalSubs} ${subWord} · ${winLabel}`;
+    }
+
+    if (users.length === 0) {
+        const emptyText = unattributedSubs > 0
+            ? `${unattributedSubs} historical sighting${unattributedSubs === 1 ? '' : 's'} recorded before per-user tracking was enabled (${winLabel.toLowerCase()}). New Telegram submissions will appear per user automatically.`
+            : `No submissions recorded for ${winLabel.toLowerCase()}.`;
+        dom.userSubmissionsList.innerHTML = `<div class="top-vehicles-empty">${escapeHtml(emptyText)}</div>`;
+        if (dom.userSubmissionsLegacyNote) dom.userSubmissionsLegacyNote.classList.add('hidden');
+        return;
+    }
+
+    const maxSubs = Math.max(...users.map(u => Number(u.submission_count || 0)), 1);
+    let html = '';
+
+    users.forEach((u, idx) => {
+        const rank = u.rank || (idx + 1);
+        const rankClass = rank === 1 ? 'rank-1' : 'rank-default';
+        const count = Number(u.submission_count || 0);
+        const sharePct = Number(u.share_pct || 0);
+        const uniquePlates = Number(u.unique_plates || 0);
+        const activeDays = Number(u.active_days || 0);
+        const barPct = Math.max(8, Math.round((count / maxSubs) * 100));
+
+        const nameEsc = escapeHtml(u.display_name || 'Unknown User');
+        const filterKeyRaw = u.email || u.telegram_id || u.display_name || '';
+        const filterKeyEsc = escapeHtml(filterKeyRaw);
+        const isActiveSub = Boolean(
+            state.submitterFilter &&
+            state.submitterFilter.key &&
+            state.submitterFilter.key.toLowerCase() === filterKeyRaw.toLowerCase()
+        );
+        const roleRaw = (u.role || 'UNLINKED').toUpperCase();
+        const roleClass = ['ADMIN', 'MANAGER', 'COMMITTEE'].includes(roleRaw) ? roleRaw.toLowerCase() : 'unlinked';
+        const subLabel = count === 1 ? 'submission' : 'submissions';
+        const platesLabel = uniquePlates === 1 ? '1 plate' : `${uniquePlates} plates`;
+        const daysLabel = activeDays === 1 ? '1 day' : `${activeDays} days`;
+        const lastEsc = escapeHtml(u.last_submission || '---');
+        const tgSubtext = u.telegram_name && u.email ? `<span class="user-sub-handle">${escapeHtml(u.telegram_name)}</span>` : '';
+
+        html += `
+            <article class="user-submission-card ${isActiveSub ? 'active-filter' : ''}"
+                data-submitter-key="${filterKeyEsc}"
+                data-submitter-label="${nameEsc}"
+                role="button"
+                tabindex="0"
+                aria-pressed="${isActiveSub ? 'true' : 'false'}"
+                title="Tap or click to filter sightings submitted by ${nameEsc}">
+                <div class="user-submission-main">
+                    <span class="rank-badge ${rankClass}">#${rank}</span>
+                    <div class="user-submission-info">
+                        <div class="user-submission-name-row">
+                            <span class="user-submission-name" title="${nameEsc}">${nameEsc}</span>
+                            <span class="role-badge ${roleClass}">${escapeHtml(roleRaw)}</span>
+                        </div>
+                        ${tgSubtext}
+                        <div class="top-vehicle-meta">
+                            <span><i class="fa-solid fa-car-side"></i> ${platesLabel}</span>
+                            <span><i class="fa-regular fa-calendar-days"></i> ${daysLabel}</span>
+                            <span><i class="fa-solid fa-chart-pie"></i> ${sharePct.toFixed(1)}%</span>
+                            <span><i class="fa-regular fa-clock"></i> Last: ${lastEsc}</span>
+                        </div>
+                    </div>
+                    <div class="top-vehicle-count">
+                        <span class="occurrence-number">${count}</span>
+                        <span class="occurrence-label">${subLabel}</span>
+                    </div>
+                </div>
+                <div class="occurrence-bar-track" aria-hidden="true">
+                    <div class="occurrence-bar-fill" style="width: ${barPct}%;"></div>
+                </div>
+            </article>
+        `;
+    });
+
+    dom.userSubmissionsList.innerHTML = html;
+
+    // Clicking or tapping a submission card filters the sightings list to that user's submissions
+    dom.userSubmissionsList.querySelectorAll('.user-submission-card').forEach(card => {
+        const triggerSubFilter = () => {
+            const key = card.dataset.submitterKey || '';
+            const label = card.dataset.submitterLabel || key;
+            filterBySubmitter(key, label);
+        };
+        card.addEventListener('click', () => triggerSubFilter());
+        card.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                triggerSubFilter();
+            }
+        });
+    });
+
+    updateUserSubmissionActiveHighlight();
+
+    if (dom.userSubmissionsLegacyNote) {
+        if (unattributedSubs > 0) {
+            dom.userSubmissionsLegacyNote.innerHTML = `<i class="fa-solid fa-circle-info"></i> Plus <strong>${unattributedSubs}</strong> earlier sighting${unattributedSubs === 1 ? '' : 's'} recorded before per-user tracking was enabled (${attributedSubs} attributed of ${totalSubs} total).`;
+            dom.userSubmissionsLegacyNote.classList.remove('hidden');
+        } else {
+            dom.userSubmissionsLegacyNote.classList.add('hidden');
+        }
+    }
+}
+
+function filterBySubmitter(submitterKey, submitterLabel) {
+    const cleanKey = (submitterKey || '').trim();
+    if (!cleanKey) return;
+
+    const isClearing = Boolean(
+        state.submitterFilter &&
+        state.submitterFilter.key &&
+        state.submitterFilter.key.toLowerCase() === cleanKey.toLowerCase()
+    );
+
+    if (isClearing) {
+        state.submitterFilter = null;
+    } else {
+        // Clear any conflicting plate filter so clicking a user card shows all of their submissions
+        dom.searchPlate.value = '';
+        state.searchQuery = '';
+        state.submitterFilter = {
+            key: cleanKey,
+            label: submitterLabel || cleanKey,
+            window: state.userSubmissionsWindow || '30d'
+        };
+    }
+
+    updateTopVehicleActiveHighlight();
+    updateUserSubmissionActiveHighlight();
+    fetchDetections();
+
+    if (!isClearing && dom.detectionsSection) {
+        dom.detectionsSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+}
+
+function updateUserSubmissionActiveHighlight() {
+    if (!dom.userSubmissionsList) return;
+    const activeKey = state.submitterFilter && state.submitterFilter.key
+        ? state.submitterFilter.key.toLowerCase()
+        : '';
+    dom.userSubmissionsList.querySelectorAll('.user-submission-card').forEach(card => {
+        const cardKey = (card.dataset.submitterKey || '').toLowerCase();
+        const isMatch = Boolean(activeKey && cardKey === activeKey);
+        card.classList.toggle('active-filter', isMatch);
+        card.setAttribute('aria-pressed', isMatch ? 'true' : 'false');
+    });
+}
+
 function filterByTopVehiclePlate(plate) {
     const cleanPlate = (plate || '').trim();
     if (!cleanPlate) return;
@@ -1411,11 +1692,13 @@ function filterByTopVehiclePlate(plate) {
         dom.searchPlate.value = '';
         state.searchQuery = '';
     } else {
+        state.submitterFilter = null;
         dom.searchPlate.value = cleanPlate;
         state.searchQuery = cleanPlate;
     }
 
     updateTopVehicleActiveHighlight();
+    updateUserSubmissionActiveHighlight();
     fetchDetections();
 
     if (!isClearing && dom.detectionsSection) {
@@ -1439,12 +1722,26 @@ function updateTopVehicleActiveHighlight() {
     }
 
     if (dom.topVehiclesFilterHint && dom.activeFilterPlate) {
-        if (currentQuery) {
-            dom.activeFilterPlate.textContent = matchedPlate || currentQuery.toUpperCase();
-            if (dom.activeFilterCount) {
-                const count = state.detections.length;
-                dom.activeFilterCount.textContent = `· ${count} ${count === 1 ? 'sighting' : 'sightings'}`;
+        const activeSub = state.submitterFilter && state.submitterFilter.key ? state.submitterFilter : null;
+        const count = state.detections.length;
+        const countLabel = `· ${count} ${count === 1 ? 'sighting' : 'sightings'}`;
+
+        if (activeSub) {
+            const winLabel = TOP_WINDOW_LABELS[activeSub.window] || 'Selected period';
+            if (dom.activeFilterPrefix) dom.activeFilterPrefix.textContent = 'Sightings submitted by';
+            dom.activeFilterPlate.textContent = activeSub.label || activeSub.key;
+            if (dom.activeFilterExtra) {
+                dom.activeFilterExtra.textContent = currentQuery
+                    ? `(${winLabel}) matching ${currentQuery.toUpperCase()}`
+                    : `(${winLabel})`;
             }
+            if (dom.activeFilterCount) dom.activeFilterCount.textContent = countLabel;
+            dom.topVehiclesFilterHint.classList.remove('hidden');
+        } else if (currentQuery) {
+            if (dom.activeFilterPrefix) dom.activeFilterPrefix.textContent = 'Sightings list filtered by plate';
+            dom.activeFilterPlate.textContent = matchedPlate || currentQuery.toUpperCase();
+            if (dom.activeFilterExtra) dom.activeFilterExtra.textContent = '';
+            if (dom.activeFilterCount) dom.activeFilterCount.textContent = countLabel;
             dom.topVehiclesFilterHint.classList.remove('hidden');
         } else {
             dom.topVehiclesFilterHint.classList.add('hidden');
@@ -1488,6 +1785,12 @@ async function fetchDetections() {
     const params = new URLSearchParams();
     if (state.searchQuery) {
         params.append('plate', state.searchQuery);
+    }
+    if (state.submitterFilter && state.submitterFilter.key) {
+        params.append('submitted_by', state.submitterFilter.key);
+        if (state.submitterFilter.window) {
+            params.append('window', state.submitterFilter.window);
+        }
     }
     
     // Select specific columns to reduce data transfer

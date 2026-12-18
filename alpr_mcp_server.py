@@ -282,7 +282,7 @@ def get_vehicle_tags(plate_number: str = "", category: str = "") -> str:
     description=(
         "Create or update a tag/watchlist record for a license plate in ALPR. "
         "Valid categories: RESIDENT, AUTHORISED, VISITOR_WARNING, BANNED, WATCHLIST. "
-        "BANNED and WATCHLIST tags automatically trigger real-time Admin Telegram alerts on future sightings."
+        "BANNED and WATCHLIST tags automatically trigger real-time Admin & Manager Telegram alerts on future sightings."
     ),
 )
 def tag_vehicle(

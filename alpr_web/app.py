@@ -592,15 +592,52 @@ def get_top_vehicles_api():
     })
 
 
+@app.route('/api/analytics/user-submissions', methods=['GET'])
+@admin_required
+def get_user_submissions_api():
+    """ADMIN-only analytics: quantity of ALPR submissions per user across consistent rolling timeframes."""
+    raw_window = (request.args.get('window', '30d') or '30d').strip().lower()
+    if raw_window not in TOP_VEHICLE_WINDOWS:
+        return jsonify({
+            "error": "Invalid window parameter. Expected '7d', '15d', '30d', '60d', '90d', or 'all'."
+        }), 400
+
+    canonical_window, days = TOP_VEHICLE_WINDOWS[raw_window]
+    result = db.get_submissions_by_user(days=days)
+    return jsonify({
+        "window": canonical_window,
+        "days": result.get("days"),
+        "cutoff_date": result.get("cutoff_date"),
+        "total_submissions": result.get("total_submissions", 0),
+        "attributed_submissions": result.get("attributed_submissions", 0),
+        "unattributed_submissions": result.get("unattributed_submissions", 0),
+        "active_submitters": result.get("active_submitters", 0),
+        "users": result.get("users", []),
+    })
+
+
 @app.route('/api/detections', methods=['GET'])
 @login_required
 def get_detections():
     # Fetch filter options from query parameters
     plate_filter = request.args.get('plate', '').strip()
-    
-    # Fetch all detections or filter by plate
-    if plate_filter:
-        raw_detections = db.search_by_plate(plate_filter)
+    is_admin = (session.get('role') or '').upper() == 'ADMIN'
+    submitted_by_filter = request.args.get('submitted_by', '').strip() if is_admin else ''
+    raw_window = (request.args.get('window', '') or '').strip().lower() if is_admin else ''
+    days_filter = None
+    if raw_window:
+        if raw_window not in TOP_VEHICLE_WINDOWS:
+            return jsonify({
+                "error": "Invalid window parameter. Expected '7d', '15d', '30d', '60d', '90d', or 'all'."
+            }), 400
+        _, days_filter = TOP_VEHICLE_WINDOWS[raw_window]
+
+    if plate_filter or submitted_by_filter or days_filter is not None:
+        raw_detections = db.get_detections_filtered(
+            plate_number=plate_filter,
+            submitted_by=submitted_by_filter,
+            days=days_filter,
+        )
     else:
         raw_detections = db.get_all_detections()
         
@@ -688,6 +725,10 @@ def export_detections():
     
     ids_filter = request.args.get('ids', '').strip()
     plate_filter = request.args.get('plate', '').strip()
+    is_admin = (session.get('role') or '').upper() == 'ADMIN'
+    submitted_by_filter = request.args.get('submitted_by', '').strip() if is_admin else ''
+    raw_window = (request.args.get('window', '') or '').strip().lower() if is_admin else ''
+    days_filter = TOP_VEHICLE_WINDOWS[raw_window][1] if raw_window in TOP_VEHICLE_WINDOWS else None
     
     if ids_filter:
         try:
@@ -697,8 +738,12 @@ def export_detections():
         except Exception as e:
             print(f"Error parsing IDs for export: {e}")
             detections = []
-    elif plate_filter:
-        detections = db.search_by_plate(plate_filter)
+    elif plate_filter or submitted_by_filter or days_filter is not None:
+        detections = db.get_detections_filtered(
+            plate_number=plate_filter,
+            submitted_by=submitted_by_filter,
+            days=days_filter,
+        )
     else:
         detections = db.get_all_detections()
         

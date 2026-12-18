@@ -361,7 +361,7 @@ class ALPRAgent:
     def check_and_notify_watchlist(self, detection_result, det_date, det_time, uploader_chat_id=None, tag=None) -> int:
         """
         Checks if a detected license plate matches an active watchlist/banned tag and broadcasts
-        high-priority Telegram alerts to all registered ADMIN Telegram IDs.
+        high-priority Telegram alerts to all registered ADMIN and MANAGER Telegram IDs.
         Returns the number of alert messages sent.
         """
         plate = (detection_result or {}).get("plate", "")
@@ -373,9 +373,9 @@ class ALPRAgent:
         if not active_tag.get("alert_on_sighting") and active_tag.get("category") not in ("BANNED", "WATCHLIST"):
             return 0
 
-        admin_ids = self.db.get_admin_telegram_ids()
-        if not admin_ids and self.authorized_users:
-            admin_ids = [str(self.authorized_users[0])]
+        recipient_ids = self.db.get_watchlist_alert_telegram_ids()
+        if not recipient_ids and self.authorized_users:
+            recipient_ids = [str(self.authorized_users[0])]
 
         veh_desc = " ".join(
             p for p in (
@@ -393,12 +393,12 @@ class ALPRAgent:
             f"• Notes: {notes}"
         )
         sent = 0
-        for admin_id in admin_ids:
+        for recipient_id in recipient_ids:
             try:
-                self.bot.send_message(int(admin_id), alert_text)
+                self.bot.send_message(int(recipient_id), alert_text)
                 sent += 1
             except Exception as exc:
-                print(f"--- [WATCHLIST-ERROR] Failed alerting admin {admin_id}: {exc} ---")
+                print(f"--- [WATCHLIST-ERROR] Failed alerting staff {recipient_id}: {exc} ---")
         return sent
 
     def process_update(self, update):
@@ -445,6 +445,16 @@ class ALPRAgent:
             raw_response = self.perception.recognize_file(local_path)
             result = self.perception.parse_best_result(raw_response)
             if result:
+                sender = message.get('from') or {}
+                submitter_tg_id = str(sender.get('id') or chat_id).strip()
+                submitter_name = " ".join(
+                    p for p in (sender.get('first_name'), sender.get('last_name')) if p
+                ).strip()
+                if not submitter_name and sender.get('username'):
+                    submitter_name = f"@{sender['username']}"
+                linked_user = self.db.get_user_by_telegram_id(submitter_tg_id)
+                submitter_email = linked_user['email'] if linked_user else ''
+
                 db_id = self.db.insert_detection(
                     plate_number=result['plate'],
                     confidence=result['confidence'],
@@ -457,7 +467,10 @@ class ALPRAgent:
                     detection_date=det_date,
                     detection_time=det_time,
                     image_path=local_path,
-                    raw_json=raw_response
+                    raw_json=raw_response,
+                    submitted_by_telegram_id=submitter_tg_id,
+                    submitted_by_email=submitter_email,
+                    submitted_by_name=submitter_name,
                 )
                 print(f"--- [PHOTO] Processed image for chat_id={chat_id}: plate={result['plate']} db_id={db_id} ---", flush=True)
                 if db_id:

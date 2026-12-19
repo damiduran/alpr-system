@@ -32,7 +32,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 ZERO_SHA = "0" * 40
 MCP_REL_PATH = "alpr_mcp_server.py"
 DEFAULT_WATCH_LOG = Path("/tmp/alpr_mcp_sync.log")
-TERMINAL_FAILURE_STATUSES = {"FAILED", "CRASHED", "REMOVED", "CANCELED", "CANCELLED"}
+TERMINAL_FAILURE_STATUSES = {"FAILED", "CRASHED", "CANCELED", "CANCELLED"}
 
 
 def _resolve_string_node(node: ast.AST, string_constants: Dict[str, str]) -> Optional[str]:
@@ -270,23 +270,42 @@ def restart_scarecrow_service(
             _append_log(log_file, f"ERROR: {msg}")
         return 1
 
-    cmd = [railway_bin, "service", "restart", "-s", service_name, "-y"]
+    cmd = [railway_bin, "service", "restart", "-s", service_name, "-y", "--json"]
     if log_file:
         _append_log(log_file, f"Executing: {' '.join(cmd)} (cwd={scarecrow_dir})")
     else:
         print(f"🔄 Restarting Railway service '{service_name}' from {scarecrow_dir}...")
 
-    proc = subprocess.run(cmd, cwd=str(scarecrow_dir), capture_output=bool(log_file), text=True)
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(scarecrow_dir),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+    except subprocess.TimeoutExpired:
+        msg = "railway service restart timed out after 45s."
+        if log_file:
+            _append_log(log_file, f"ERROR: {msg}")
+        else:
+            print(f"❌ {msg}", file=sys.stderr)
+        return 1
+
     if proc.returncode == 0:
-        done_msg = "Scarecrow restart requested — Hermes will re-discover live ALPR MCP tools on boot."
+        detail = (proc.stdout or "").strip()
+        done_msg = f"Scarecrow restart requested ({detail or 'ok'}) — Hermes will re-discover live ALPR MCP tools on boot."
         if log_file:
             _append_log(log_file, f"SUCCESS: {done_msg}")
         else:
             print(f"✅ {done_msg}")
     else:
-        err_detail = (proc.stderr or proc.stdout or "").strip() if log_file else ""
+        err_detail = (proc.stderr or proc.stdout or "").strip()
         if log_file:
             _append_log(log_file, f"ERROR: railway service restart failed (rc={proc.returncode}): {err_detail}")
+        else:
+            print(f"❌ railway service restart failed (rc={proc.returncode}): {err_detail}", file=sys.stderr)
     return proc.returncode
 
 
@@ -346,6 +365,22 @@ def watch_deploy_and_restart_scarecrow(
 
         status = str(matched.get("status") or "").upper()
         dep_id = str(matched.get("id") or "")[:8]
+        if status == "REMOVED" and deployments:
+            latest = deployments[0]
+            latest_id = str(latest.get("id") or "")[:8]
+            latest_sha = str((latest.get("meta") or {}).get("commitHash") or "")[:8]
+            if latest.get("id") != matched.get("id"):
+                _append_log(
+                    log_file,
+                    f"ALPR deploy {dep_id} ({short_sha}) superseded by newer deploy {latest_id} ({latest_sha}); following latest.",
+                )
+                matched = latest
+                dep_id = latest_id
+                status = str(matched.get("status") or "").upper()
+            else:
+                _append_log(log_file, f"ABORT: ALPR deploy {dep_id} ({short_sha}) was REMOVED; not restarting Scarecrow.")
+                return 1
+
         if status != last_status:
             _append_log(log_file, f"ALPR deploy {dep_id} ({short_sha}) -> {status}")
             last_status = status

@@ -188,5 +188,36 @@ class TestMcpSelfDescribingContract(unittest.TestCase):
         self.assertIn("did not land on origin/main", log_text)
 
 
+    def test_watcher_follows_newer_deployment_when_superseded(self):
+        old_sha = "9f0e71a6462bd47a84632b82f449478048ccdbfb"
+        new_sha = "34e1abd1234567890abcdef1234567890abcdef1"
+        restart_mock = MagicMock(return_value=0)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_path = Path(tmpdir) / "sync.log"
+            rc = check_mcp_sync.watch_deploy_and_restart_scarecrow(
+                repo_root=Path(tmpdir),
+                scarecrow_dir=Path(tmpdir),
+                commit_sha=old_sha,
+                log_file=log_path,
+                initial_delay_s=0.0,
+                poll_interval_s=1.0,
+                settle_delay_s=0.0,
+                sleep_fn=lambda _s: None,
+                monotonic_fn=lambda: 0.0,
+                fetch_deployments_fn=lambda _root: [
+                    {"id": "dep-new", "status": "SUCCESS", "meta": {"commitHash": new_sha}},
+                    {"id": "dep-old", "status": "REMOVED", "meta": {"commitHash": old_sha}},
+                ],
+                check_remote_fn=lambda _root, _sha: True,
+                restart_fn=restart_mock,
+            )
+            log_text = log_path.read_text(encoding="utf-8")
+
+        self.assertEqual(rc, 0)
+        restart_mock.assert_called_once()
+        self.assertIn("superseded by newer deploy", log_text)
+
+
 if __name__ == "__main__":
     unittest.main()

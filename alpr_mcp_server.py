@@ -12,8 +12,22 @@ from mcp.server import MCPServer
 
 from alpr_data.db_manager import DBManager, VALID_TAG_CATEGORIES, normalize_tag_category
 
+ALPR_MCP_INSTRUCTIONS = (
+    "Evergrand ALPR live vehicle intelligence & tagging server (SP101440). "
+    "Use the exposed tools for plate lookups, multi-filter searches, lifetime vehicle profiles, "
+    "By-Law 50 repeat-visitor analytics, and vehicle tag/watchlist management. "
+    "Valid tag categories: AUTHORISED (approved for visitor parking — contractor, tradesperson, "
+    "authorised visitor, or approved resident exception), RESIDENT (Evergrand resident vehicle — "
+    "not permitted in visitor parking unless AUTHORISED), VISITOR_WARNING (cautioned under By-Law 50), "
+    "WATCHLIST (auto-enables instant Admin & Manager Telegram alerts on future sightings), and "
+    "BANNED (prohibited vehicle; auto-enables instant Telegram alerts). "
+    "When calling tag_vehicle, pass the authenticated user's email as tagged_by. "
+    "Staff can manage tags in plain English (no special commands required) or via the one-tap Tag "
+    "button on vehicle cards in the ALPR Portal (https://alpr.evergrand.info)."
+)
+
 # Initialize the High-Level MCP Server
-server = MCPServer("ALPR-System-MCP-Server")
+server = MCPServer("ALPR-System-MCP-Server", instructions=ALPR_MCP_INSTRUCTIONS)
 
 # Resolve absolute path to the SQLite database
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -281,8 +295,11 @@ def get_vehicle_tags(plate_number: str = "", category: str = "") -> str:
     name="tag_vehicle",
     description=(
         "Create or update a tag/watchlist record for a license plate in ALPR. "
-        "Valid categories: RESIDENT, AUTHORISED, VISITOR_WARNING, BANNED, WATCHLIST. "
-        "BANNED and WATCHLIST tags automatically trigger real-time Admin & Manager Telegram alerts on future sightings."
+        "Valid categories: AUTHORISED (approved for visitor parking), RESIDENT (resident vehicle, "
+        "not permitted in visitor parking unless AUTHORISED), VISITOR_WARNING (By-Law 50 caution), "
+        "WATCHLIST (auto Telegram alerts to Admin & Manager), BANNED (prohibited; auto Telegram alerts). "
+        "Pass the authenticated user's email as tagged_by. Staff can also tap Tag on any vehicle card "
+        "at https://alpr.evergrand.info."
     ),
 )
 def tag_vehicle(
@@ -321,7 +338,8 @@ def tag_vehicle(
 @server.tool(
     name="remove_vehicle_tag",
     description=(
-        "Remove an existing vehicle tag or watchlist entry from a license plate in ALPR."
+        "Remove an existing vehicle tag or watchlist alert from a license plate in ALPR "
+        "(plain-English untagging or removing from watchlist; also available via https://alpr.evergrand.info)."
     ),
 )
 def remove_vehicle_tag(plate_number: str) -> str:
